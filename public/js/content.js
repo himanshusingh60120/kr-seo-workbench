@@ -1,45 +1,58 @@
 'use strict';
 /* Content tab. Loaded by main.js. A box where anyone signed in pastes content, and a check that uses no AI:
    - Spelling, against a US English dictionary (Typo.js with the en_US Hunspell dictionary, loaded in the browser).
+   - Company names: the names in the key players list (and names ending in Inc., Ltd, Corporation ...) are never
+     spell-checked as ordinary words. Each key player is looked up in Wikipedia's free search: found with the same
+     spelling, found with a different spelling (flagged), or not on Wikipedia (shown, not counted as an error).
+     A company written differently in the text and in the key players list is flagged too.
    - Repeated sentences (the same sentence pasted or written twice) and repeated words ("the the").
    - Spacing: double spaces, a space before punctuation, a missing space after punctuation, spaces inside brackets.
    Every problem is highlighted in the text. Each check is logged to the "Content" sheet tab with who ran it, when,
    and the findings; the log is listed at the bottom of the tab.
    To avoid false alarms, names are left alone: words in capitals (CAGR), words with a capital inside (iPhone),
-   capitalised words in the middle of a sentence, and capitalised words in headings and lists are not spell-checked. */
+   words with accented letters, capitalised words in the middle of a sentence, and capitalised words in headings
+   and lists are not spell-checked. */
 (function () {
   const KR = window.KR;
   const { $, esc } = KR;
 
   // The spelling dictionary (free, open source). It is fetched once per page load, on the first check.
   const TYPO_BASE = 'https://cdn.jsdelivr.net/npm/typo-js@1.3.2/';
+  // Wikipedia's search (free, no key). Used only to look up company names.
+  const WIKI = 'https://en.wikipedia.org/w/api.php?action=query&list=search&format=json&origin=*&srlimit=5&srinfo=suggestion&srprop=&srsearch=';
   const IGNORE_KEY = 'kr_ct_ignore';
   const MAX_LISTED = 150;
+  const MAX_COMPANIES = 40;
   const C = { dict: null, loading: null, last: null, text: '', savedSig: '', log: [] };
 
   const STYLE = {
     spelling: 'background:#FFE3E3;box-shadow:inset 0 -2px 0 #E5484D;border-radius:2px',
+    name: 'background:#E7DCFF;box-shadow:inset 0 -2px 0 #6E56CF;border-radius:2px',
     repeat: 'background:#FFF1C2;box-shadow:inset 0 -2px 0 #D9A400;border-radius:2px',
     spacing: 'background:#FFB8B8;box-shadow:inset 0 -2px 0 #B42318;border-radius:2px'
   };
-  const RANK = { spacing: 0, spelling: 1, repeat: 2 };
+  const RANK = { spacing: 0, spelling: 1, name: 2, repeat: 3 };
 
   // Correct industry words that an everyday dictionary may not have.
   const ALLOW = new Set(('aftermarket agritech agrochemical agrochemicals analytics automaker automakers biobanking biofuel biofuels biogas ' +
     'biologics biomanufacturing biomarker biomarkers biopharma biopharmaceutical biopharmaceuticals bioplastic bioplastics bioprocessing ' +
     'biosimilar biosimilars biotech blockchain chatbot chatbots cobot cobots cosmeceutical cosmeceuticals cyberattack cyberattacks ' +
-    'cybersecurity datacenter datacenters decarbonization digitalization drivetrain ecommerce edtech elastomer elastomers electrification ' +
-    'exoskeleton exoskeletons fintech foodservice genomics geospatial gbps ghz gwh healthcare hyperscale hyperscaler hyperscalers ' +
-    'immunotherapy immunotherapies infotainment insurtech interoperability kbps khz kph kwh lidar lifecycle mbps mechatronics medtech mhz ' +
-    'microgrid microgrids monetization mph mwh nanotechnology nearshoring neobank neobanks nonwoven nonwovens nutraceutical nutraceuticals ' +
-    'offshoring oilfield omnichannel onboarding petrochemical petrochemicals pharmacovigilance photovoltaic photovoltaics policymakers ' +
-    'polyolefin polyolefins powertrain ppm proptech proteomics recyclability regtech reshoring roadmap rpm scalability scalable smartphone ' +
-    'smartphones startup startups subsegment subsegments telehealth teleconsultation telematics telemedicine theranostics thermoplastic ' +
-    'thermoplastics traceability underserved upcycling upskilling wearables workflow workflows').split(' '));
+    'cybersecurity datacenter datacenters decarbonization deepwater digitalization downhole drillship drillships drivetrain ecommerce edtech ' +
+    'elastomer elastomers electrification exoskeleton exoskeletons fintech foodservice genomics geospatial gbps ghz gwh healthcare ' +
+    'hydrocracking hyperscale hyperscaler hyperscalers immunotherapy immunotherapies infotainment insurtech interoperability kbps khz kph ' +
+    'kwh lidar lifecycle mbps mechatronics medtech mhz microgrid microgrids midstream monetization mph mwh nanotechnology nearshoring ' +
+    'neobank neobanks nonwoven nonwovens nutraceutical nutraceuticals offshoring oilfield oilfields omnichannel onboarding onshore ' +
+    'petrochemical petrochemicals pharmacovigilance photovoltaic photovoltaics policymakers polyolefin polyolefins powertrain ppm proptech ' +
+    'proteomics recyclability regasification regtech reshoring roadmap rpm scalability scalable smartphone smartphones startup startups ' +
+    'subsea subsegment subsegments telehealth teleconsultation telematics telemedicine theranostics thermoplastic thermoplastics ' +
+    'traceability underserved upcycling upskilling wearables wellbore wellbores wellhead wellheads workflow workflows').split(' '));
 
   // First parts of hyphenated words that are not words on their own ("non-invasive", "co-founder").
   const PREFIX = new Set(('non pre post co re anti multi semi bio micro nano sub inter intra mid eco geo cyber tele agri agro hydro electro ' +
     'thermo photo neuro cardio immuno onco ultra hyper pseudo quasi macro mega meta mono poly tri omni pan para peri trans auto').split(' '));
+
+  // Words that are part of a company's legal form, not of its name.
+  const LEGAL = new Set('inc incorporated ltd limited llc plc corp corporation company co ag ab se sa spa gmbh kgaa nv bv asa oyj pvt group holdings the and'.split(' '));
 
   // ---------- the dictionary ----------
   function loadScript(src) {
@@ -102,33 +115,39 @@
   }
   function inSpans(spans, s, e) { return spans.some((x) => s < x[1] && e > x[0]); }
 
-  // True when the word at this position starts a sentence (or the line).
+  // True when the word at this position starts a sentence (or the line). A word that only follows an opening
+  // bracket, as in "S.A. (Petrobras)", does not start a sentence.
   function atStart(line, idx) {
     const before = line.slice(0, idx);
-    if (/^[\s\-\u2022\u00b7*\d.)(\[\]"']*$/.test(before)) return true;
-    return /[.!?:]["')\]]*\s+["'(\[]*$/.test(before);
+    if (/^[\s\-\u2022\u00b7*\d.)"']*$/.test(before)) return true;
+    return /[.!?:]["')\]]*\s+["']*$/.test(before);
   }
+
+  // A line that ends with a company's legal form ("Ingersoll Rand Inc.", "Nikkiso Co., Ltd.") does not end a sentence.
+  const SUFFIX_END = /\b(?:Inc|Ltd|Co|Corp|S\.A|S\.p\.A|L\.L\.C|N\.V|B\.V|Bros|Plc)\.$/;
 
   // A heading or a list line such as "Market Dynamics" or "Siemens Healthineers AG": short, no full stop, mostly capitalised.
   function titleLike(line) {
     const t = line.trim();
-    if (!t || /[.!?]$/.test(t)) return false;
+    if (!t || (/[.!?]$/.test(t) && !SUFFIX_END.test(t))) return false;
     const words = t.match(/[A-Za-z][A-Za-z'-]*/g) || [];
     if (!words.length || words.length > 12) return false;
     return words.filter((w) => /^[A-Z]/.test(w)).length / words.length >= 0.6;
   }
 
   // The words worth spell-checking in a line. Left out: 1 and 2 letter words, words next to a digit (5G, 20th),
-  // words in capitals (CAGR, EVs) and words with a capital inside (iPhone, mRNA).
+  // words in capitals (CAGR, EVs), words with a capital inside (iPhone, mRNA) and words with accented or
+  // non-English letters ("Petróleo"), which are foreign names.
   function tokensOf(line, spans) {
     const out = [];
-    const re = /[A-Za-z]+(?:['-][A-Za-z]+)*/g;
+    const re = /\p{L}+(?:['-]\p{L}+)*/gu;
     let m;
     while ((m = re.exec(line))) {
       const w = m[0];
       const s = m.index;
       const e = s + w.length;
       if (w.length <= 2 || inSpans(spans, s, e)) continue;
+      if (/[^A-Za-z'-]/.test(w)) continue;
       if (/\d/.test(line.charAt(s - 1)) || /\d/.test(line.charAt(e))) continue;
       if (/^[A-Z]+s?$/.test(w) || /[A-Z]/.test(w.slice(1))) continue;
       out.push({ w, s, e, cap: /^[A-Z]/.test(w), start: atStart(line, s) });
@@ -175,6 +194,131 @@
     return (a > 0 ? '...' : '') + line.slice(a, b).trim() + (b < line.length ? '...' : '');
   }
 
+  // ---------- company names ----------
+  // A company name reduced to its own words: no accents, no bracketed note, no legal form ("Inc.", "Ltd", "S.p.A.").
+  function coreKey(name) {
+    return String(name || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/\([^)]*\)/g, ' ').toLowerCase()
+      .replace(/\bs\.p\.a\b|\bs\.a\b|\bl\.l\.c\b|\bn\.v\b|\bb\.v\b/g, ' ').replace(/[^a-z0-9]+/g, ' ').trim()
+      .split(' ').filter((w) => w && !LEGAL.has(w)).join(' ');
+  }
+
+  // What is typed into Wikipedia's search for a company: its name without the bracketed note and the legal form.
+  function searchName(name) {
+    const words = String(name || '').replace(/\([^)]*\)/g, ' ').replace(/,/g, ' ').trim().split(/\s+/)
+      .filter((w) => w && w !== '&' && !LEGAL.has(w.toLowerCase().replace(/\./g, '')));
+    return words.join(' ') || String(name || '').trim();
+  }
+
+  // Number of single-letter changes between two texts (stops caring above 3).
+  function distance(a, b) {
+    if (Math.abs(a.length - b.length) > 3) return 9;
+    let prev = [];
+    for (let j = 0; j <= b.length; j++) prev.push(j);
+    for (let i = 1; i <= a.length; i++) {
+      const cur = [i];
+      for (let j = 1; j <= b.length; j++) {
+        cur.push(Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a.charAt(i - 1) === b.charAt(j - 1) ? 0 : 1)));
+      }
+      prev = cur;
+    }
+    return prev[b.length];
+  }
+
+  // Two names that are almost, but not exactly, the same: one or two letters apart.
+  function close(a, b) {
+    if (!a || !b || a === b) return false;
+    const n = Math.min(a.length, b.length);
+    if (n < 5) return false;
+    return distance(a, b) <= (n < 8 ? 1 : 2);
+  }
+
+  const LIST_END = /^(research methodology|frequently asked|faqs?\b|how we|custom offerings|recent developments|key industry|about )/i;
+  const NAME_RE = /(?:[A-Z][A-Za-z0-9&'-]*\s+){1,4}(?:Inc|Incorporated|Ltd|Limited|LLC|PLC|Corp|Corporation|Company|GmbH)\b\.?/g;
+
+  // The company names in the text: every line of the key players list, and names in the running text that end
+  // in a legal form. Returns [{ name, key, list, occ: [{ line, s, e }], status, match, note }].
+  function findCompanies(lines) {
+    const map = new Map();
+    const add = (name, li, s, e, list) => {
+      const key = coreKey(name);
+      if (key.length < 2) return;
+      let c = map.get(key);
+      if (!c) { c = { name, key, list: false, occ: [], status: '', match: '', note: '' }; map.set(key, c); }
+      if (list && !c.list) { c.list = true; c.name = name; }
+      c.occ.push({ line: li, s, e });
+    };
+    let head = -1;
+    lines.forEach((l, i) => { if (/key (players|companies)/i.test(l) && l.trim().length <= 160) head = i; });
+    const listLines = new Set();
+    if (head >= 0) {
+      for (let li = head + 1; li < lines.length; li++) {
+        const raw = lines[li];
+        const lead = raw.length - raw.replace(/^[\s\-\u2022\u00b7*]+/, '').length;
+        const name = raw.slice(lead).trim();
+        if (!name) continue;
+        if (name.length > 100 || /\?$/.test(name) || !/^[A-Z0-9]/.test(name) || LIST_END.test(name)) break;
+        listLines.add(li);
+        add(name, li, lead, lead + name.length, true);
+      }
+    }
+    lines.forEach((line, li) => {
+      if (listLines.has(li)) return;
+      NAME_RE.lastIndex = 0;
+      let m;
+      while ((m = NAME_RE.exec(line))) add(m[0].replace(/\s+/g, ' ').trim(), li, m.index, m.index + m[0].length, false);
+    });
+    return Array.from(map.values());
+  }
+
+  async function wikiSearch(q) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 8000);
+    try {
+      const r = await fetch(WIKI + encodeURIComponent(q), { signal: ctrl.signal });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const j = await r.json();
+      const qy = j.query || {};
+      return { titles: (qy.search || []).map((x) => String(x.title || '')), suggestion: String((qy.searchinfo || {}).suggestion || '') };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  // Looks one company up. "Verified" = Wikipedia has a page with this spelling. "Check spelling" = it has a page
+  // one or two letters away. "Not found" = no page, which is normal for smaller companies.
+  async function verifyOne(c) {
+    let r;
+    try {
+      r = await wikiSearch(searchName(c.name));
+    } catch (e) {
+      c.status = 'Not checked';
+      c.note = 'Wikipedia could not be reached.';
+      return;
+    }
+    const cands = r.titles.map((t) => ({ t, k: coreKey(t) })).filter((x) => x.k);
+    const exact = cands.find((x) => x.k === c.key) || cands.find((x) => x.k.indexOf(c.key + ' ') === 0);
+    if (exact) { c.status = 'Verified'; c.match = exact.t; return; }
+    let near = cands.find((x) => close(x.k, c.key));
+    if (!near && r.suggestion && close(coreKey(r.suggestion), c.key)) near = { t: r.suggestion };
+    if (near) { c.status = 'Check spelling'; c.match = near.t; return; }
+    c.status = 'Not found';
+  }
+
+  // The companies that get looked up: the key players list, or, without one, the names found in the text.
+  function toVerify(companies) {
+    const listed = companies.filter((c) => c.list);
+    return (listed.length ? listed : companies).slice(0, MAX_COMPANIES);
+  }
+
+  // Findings from the lookup: only a different spelling on Wikipedia is a finding.
+  function lookupIssues(companies) {
+    return companies.filter((c) => c.status === 'Check spelling').map((c) => ({
+      type: 'name', section: 'Company name', severity: 'check', marks: c.occ, quote: c.name,
+      problem: '"' + c.name + '" was not found on Wikipedia with this spelling, but "' + c.match + '" was.',
+      fix: 'Check the spelling against the company\'s own website.'
+    }));
+  }
+
   // ---------- the check ----------
   function analyse(text, d) {
     const ign = ignored();
@@ -183,6 +327,22 @@
     const titles = lines.map(titleLike);
     let para = 0;
     const paraNo = lines.map((l) => (l.trim() ? ++para : para));
+
+    // 0. Company names. Their words are names, so they are never spell-checked as ordinary words.
+    const companies = findCompanies(lines);
+    const nameWords = new Set();
+    companies.forEach((c) => (c.name.match(/[A-Za-z]{3,}/g) || []).forEach((w) => nameWords.add(w.toLowerCase())));
+    const names = [];
+    const listed = companies.filter((c) => c.list);
+    companies.filter((c) => !c.list).forEach((c) => {
+      const hit = listed.find((l) => close(c.key, l.key));
+      if (!hit) return;
+      names.push({
+        type: 'name', section: 'Company name', severity: 'warning', marks: c.occ, quote: c.name,
+        problem: '"' + c.name + '" is spelled differently from "' + hit.name + '" in the key players list.',
+        fix: 'Use one spelling for the company everywhere.'
+      });
+    });
 
     // 1. Spelling.
     const toks = lines.map((line, li) => tokensOf(line, spans[li]));
@@ -199,8 +359,10 @@
     };
     toks.forEach((list, li) => list.forEach((t) => {
       let sev = 'error';
+      const lw = t.w.toLowerCase();
+      if (nameWords.has(lw)) return;
       if (t.cap) {
-        if (titles[li] || !t.start || midCaps.has(t.w.toLowerCase())) return;
+        if (titles[li] || !t.start || midCaps.has(lw)) return;
         sev = 'check';
       }
       if (known(d, t.w, ign)) return;
@@ -209,7 +371,7 @@
       t.w.split('-').forEach((part) => {
         const s = pos;
         pos += part.length + 1;
-        if (part.length <= 2 || PREFIX.has(part.toLowerCase()) || known(d, part, ign)) return;
+        if (part.length <= 2 || PREFIX.has(part.toLowerCase()) || nameWords.has(part.toLowerCase()) || known(d, part, ign)) return;
         flag(part, li, s, s + part.length, sev);
       });
     }));
@@ -289,16 +451,26 @@
       }
     });
 
-    const issues = spelling.concat(repeated, spacing);
-    const marks = lines.map(() => []);
-    issues.forEach((it, ci) => {
-      it.marks.forEach((mk) => marks[mk.line].push({ s: mk.s, e: mk.e, type: it.type, ci, title: it.section + ': ' + it.problem }));
+    return finalise({
+      lines, companies,
+      base: spelling.concat(names, repeated, spacing),
+      words: (String(text || '').match(/[A-Za-z0-9][A-Za-z0-9'&.-]*/g) || []).length
     });
-    return {
-      lines, marks, issues,
-      words: (String(text || '').match(/[A-Za-z0-9][A-Za-z0-9'&.-]*/g) || []).length,
-      counts: { spelling: spelling.length, repeated: repeated.length, spacing: spacing.length }
-    };
+  }
+
+  // Puts the findings in their final order (the company lookup adds its own), numbers them and places the highlights.
+  function finalise(res) {
+    const all = res.base.concat(lookupIssues(res.companies));
+    const order = ['spelling', 'name', 'repeat', 'spacing'];
+    res.issues = [];
+    order.forEach((type) => all.forEach((it) => { if (it.type === type) res.issues.push(it); }));
+    res.marks = res.lines.map(() => []);
+    res.issues.forEach((it, ci) => {
+      it.marks.forEach((mk) => res.marks[mk.line].push({ s: mk.s, e: mk.e, type: it.type, ci, title: it.section + ': ' + it.problem }));
+    });
+    const n = (type) => res.issues.filter((it) => it.type === type).length;
+    res.counts = { spelling: n('spelling'), names: n('name'), repeated: n('repeat'), spacing: n('spacing') };
+    return res;
   }
 
   function setFix(it) {
@@ -345,6 +517,24 @@
       (list.length > shown.length ? '<p class="hint">' + (list.length - shown.length) + ' more are highlighted in the text but not listed here.</p>' : '');
   }
 
+  function companyStatus(c) {
+    if (c.status === 'Verified') return '<span class="tag ok">Found</span> <span class="small">Wikipedia: ' + esc(c.match) + '</span>';
+    if (c.status === 'Check spelling') return '<span class="tag bad">Check spelling</span> <span class="small">Wikipedia has: ' + esc(c.match) + '</span>';
+    if (c.status === 'Not found') return '<span class="tag">Not on Wikipedia</span> <span class="small muted">not an error; check the company\'s website if unsure</span>';
+    if (c.status === 'Not checked') return '<span class="tag">Not checked</span> <span class="small muted">' + esc(c.note) + '</span>';
+    return '<span class="small muted">In the text only (not looked up)</span>';
+  }
+
+  function companiesHtml(res) {
+    const list = res.companies || [];
+    if (!list.length) return '<p class="hint">No key players list and no company names ending in Inc., Ltd, Corporation or similar were found in the text.</p>';
+    const rows = list.slice().sort((a, b) => (b.list ? 1 : 0) - (a.list ? 1 : 0));
+    return '<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Company</th><th>Where</th><th>Wikipedia lookup</th></tr></thead><tbody>' +
+      rows.map((c) => '<tr><td><b>' + esc(c.name) + '</b></td><td class="small">' + (c.list ? 'Key players list' : 'In the text') + (c.occ.length > 1 ? ' · ' + c.occ.length + ' times' : '') + '</td>' +
+        '<td>' + companyStatus(c) + '</td></tr>').join('') + '</tbody></table></div>' +
+      '<p class="hint">"Found" means Wikipedia has a page for the company with this spelling. It does not check the legal form (Inc., Ltd, GmbH). Smaller companies are often not on Wikipedia, so "Not on Wikipedia" is not counted as an error.</p>';
+  }
+
   function card(title, body) { return '<div class="card"><h2>' + esc(title) + '</h2>' + body + '</div>'; }
   function cell(n, label, bad) { return '<div class="cell"><div class="num' + (bad ? ' bad' : n === 0 ? ' good' : '') + '">' + n + '</div><div class="lbl">' + esc(label) + '</div></div>'; }
 
@@ -353,19 +543,20 @@
     const box = $('#ctResults');
     if (!res) { box.innerHTML = ''; return; }
     const c = res.counts;
-    const total = c.spelling + c.repeated + c.spacing;
+    const total = c.spelling + c.names + c.repeated + c.spacing;
     const text = res.lines.map((line, li) => (line.trim() ? '<p style="white-space:pre-wrap;margin:0 0 10px">' + lineHtml(line, res.marks[li]) + '</p>' : '')).join('');
     box.innerHTML =
       card('Result: ' + (total ? total + ' issue' + (total === 1 ? '' : 's') + ' found' : 'no issues found'),
         '<div class="summary">' + cell(res.words.toLocaleString('en-US'), 'Words') + cell(c.spelling, 'Spelling', c.spelling > 0) +
-        cell(c.repeated, 'Repeated sentences or words', c.repeated > 0) + cell(c.spacing, 'Spacing', c.spacing > 0) + '</div>' +
-        '<p class="hint">Checked with a US English dictionary and plain rules. No AI was used.</p>') +
+        cell(c.names, 'Company names', c.names > 0) + cell(c.repeated, 'Repeated sentences or words', c.repeated > 0) + cell(c.spacing, 'Spacing', c.spacing > 0) + '</div>' +
+        '<p class="hint">Checked with a US English dictionary, plain rules and a Wikipedia lookup of the company names. No AI was used.</p>') +
       card('Content with the errors highlighted',
-        '<p class="hint">' + swatch('spelling', 'Spelling') + ' ' + swatch('repeat', 'Repeated') + ' ' + swatch('spacing', 'Spacing') +
+        '<p class="hint">' + swatch('spelling', 'Spelling') + ' ' + swatch('name', 'Company name') + ' ' + swatch('repeat', 'Repeated') + ' ' + swatch('spacing', 'Spacing') +
         ' &nbsp;Hover over a highlight to read the problem, or click an issue below to jump to it.</p>' +
         '<div id="ctHighlight" class="kr-preview" style="max-height:640px">' + text + '</div>') +
       card('Spelling (US English)', listHtml(res, 'spelling', 'No spelling errors found.') +
-        '<p class="hint">Names are not spell-checked: words in capitals, capitalised words in the middle of a sentence, and headings or lists in title case. "Ignore word" is remembered in this browser only.</p>') +
+        '<p class="hint">Names are not spell-checked as ordinary words: company names, words in capitals, capitalised words in the middle of a sentence, and headings or lists in title case. "Ignore word" is remembered in this browser only.</p>') +
+      card('Company names', (c.names ? listHtml(res, 'name', '') : '<p class="ok-msg">No company name problems found.</p>') + companiesHtml(res)) +
       card('Repeated sentences and words', listHtml(res, 'repeat', 'No sentence or word is repeated.')) +
       card('Spacing', listHtml(res, 'spacing', 'No spacing problems found.'));
   }
@@ -381,9 +572,18 @@
   }
 
   // ---------- the log ----------
-  function logLines(list) {
-    return list.slice(0, MAX_LISTED).map((x, i) => (i + 1) + '. [' + x.severity + '] ' + x.section + ': ' + x.problem + (x.fix ? ' -> ' + x.fix : '') + (x.quote ? ' | "' + x.quote + '"' : '')).join('\n') +
+  function logLines(res) {
+    const list = res.issues;
+    let out = list.slice(0, MAX_LISTED).map((x, i) => (i + 1) + '. [' + x.severity + '] ' + x.section + ': ' + x.problem + (x.fix ? ' -> ' + x.fix : '') + (x.quote ? ' | "' + x.quote + '"' : '')).join('\n') +
       (list.length > MAX_LISTED ? '\n(' + (list.length - MAX_LISTED) + ' more findings were not listed.)' : '');
+    const by = (status) => (res.companies || []).filter((c) => c.status === status).map((c) => c.name);
+    const found = by('Verified');
+    const missing = by('Not found');
+    const skipped = by('Not checked');
+    if (found.length) out += '\nCompany names found on Wikipedia: ' + found.join('; ') + '.';
+    if (missing.length) out += '\nCompany names not on Wikipedia (not counted as errors): ' + missing.join('; ') + '.';
+    if (skipped.length) out += '\nCompany names not looked up (Wikipedia could not be reached): ' + skipped.join('; ') + '.';
+    return out.trim();
   }
 
   function sigOf(s) {
@@ -398,7 +598,7 @@
     if (sig === C.savedSig) { prog.info('This exact text is already in the log, so a second entry was not added.'); return; }
     const sv = prog.step('Saving the check to the log...');
     try {
-      const r = await KR.api('content', 'save', { name, words: res.words, counts: res.counts, findings: logLines(res.issues) });
+      const r = await KR.api('content', 'save', { name, words: res.words, counts: res.counts, findings: logLines(res) });
       C.savedSig = sig;
       sv.done('Logged in the "Content" sheet: ' + r.by + ', ' + r.at);
       loadLog();
@@ -476,8 +676,28 @@
       s = prog.step('Checking spelling, repeated sentences and spacing...');
       await KR.sleep(30);
       const res = analyse(text, d);
-      const c = res.counts;
+      let c = res.counts;
       s.done('Checked ' + res.words.toLocaleString('en-US') + ' words: ' + c.spelling + ' spelling, ' + c.repeated + ' repeated, ' + c.spacing + ' spacing');
+
+      const todo = toVerify(res.companies);
+      if (todo.length) {
+        s = prog.step('Looking up ' + todo.length + ' company name' + (todo.length === 1 ? '' : 's') + ' on Wikipedia...');
+        let done = 0;
+        await KR.runLimited(todo.map((co) => async () => {
+          await verifyOne(co);
+          done++;
+          s.set('Looking up company names on Wikipedia... ' + done + '/' + todo.length);
+        }), 4);
+        finalise(res);
+        c = res.counts;
+        const n = (status) => todo.filter((co) => co.status === status).length;
+        const failed = n('Not checked');
+        const msg = 'Company names: ' + n('Verified') + ' found, ' + n('Check spelling') + ' to check, ' + n('Not found') + ' not on Wikipedia' + (failed ? ', ' + failed + ' not looked up' : '');
+        if (failed === todo.length) s.fail('Company names were not looked up: Wikipedia could not be reached.'); else s.done(msg);
+      } else {
+        prog.info('No company names were found to look up.');
+      }
+
       const need = res.issues.filter((it) => it.type === 'spelling' && it.word.length <= 14).slice(0, 30);
       if (need.length) {
         s = prog.step('Looking up suggested spellings...');
@@ -503,13 +723,20 @@
   }
 
   // "Ignore word": the word is remembered in this browser and the results are redrawn (the log is not changed).
+  // The company lookups already done are kept, so Wikipedia is not asked again.
   function ignoreWord(word) {
     if (!C.last || !C.dict) return;
     addIgnored(word);
-    const old = new Map(C.last.issues.filter((it) => it.type === 'spelling').map((it) => [it.word.toLowerCase(), it.suggestions]));
+    const oldSug = new Map(C.last.issues.filter((it) => it.type === 'spelling').map((it) => [it.word.toLowerCase(), it.suggestions]));
+    const oldCo = new Map((C.last.companies || []).map((co) => [co.key, co]));
     const res = analyse(C.text, C.dict);
+    res.companies.forEach((co) => {
+      const o = oldCo.get(co.key);
+      if (o) { co.status = o.status; co.match = o.match; co.note = o.note; }
+    });
+    finalise(res);
     res.issues.forEach((it) => {
-      if (it.type === 'spelling') it.suggestions = old.get(it.word.toLowerCase()) || [];
+      if (it.type === 'spelling') it.suggestions = oldSug.get(it.word.toLowerCase()) || [];
       setFix(it);
     });
     C.last = res;
@@ -526,7 +753,7 @@
     const tab = $('#tab-content');
     if (!tab || $('#ctText')) return;
     tab.innerHTML = '<div class="card"><h2>Content check</h2>' +
-      '<p class="lead">Paste the content and click <b>Check content</b>. The text is checked for US English spelling, sentences that appear twice, and spacing problems. No AI is used. Every problem is highlighted in the text, and each check is logged with your email, the time and the findings.</p>' +
+      '<p class="lead">Paste the content and click <b>Check content</b>. The text is checked for US English spelling, company names (looked up on Wikipedia), sentences that appear twice, and spacing problems. No AI is used. Every problem is highlighted in the text, and each check is logged with your email, the time and the findings.</p>' +
       '<label>Report or content name <span class="hint">(shown in the log)</span><input id="ctName" type="text" placeholder="Genetic Engineering Market"></label>' +
       '<div class="paste-head"><span>Content</span><span class="paste-stats" id="ctStats"></span><button id="ctClear" class="btn tiny ghost" type="button">Clear</button></div>' +
       '<textarea id="ctText" rows="16" spellcheck="false" placeholder="Paste the content here."></textarea>' +
