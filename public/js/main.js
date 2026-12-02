@@ -1,8 +1,8 @@
 'use strict';
 /* Starts the app once every script is loaded: loads the sign-in, issue-decision, in-house keyword, check results,
-   API credits, keyword ideas, content check and automatic-keyword scripts, asks the person to sign in, finds out
-   what they may do (run checks, see the credit counter), and only then opens the tool. The name box at the top
-   right shows the signed-in email. */
+   API credits, keyword ideas, content check, automatic-keyword and page-review scripts, asks the person to sign
+   in, finds out what they may do (run checks, see the credit counter), and only then opens the tool. The name box
+   at the top right shows the signed-in email. */
 (function () {
   const KR = window.KR;
 
@@ -65,6 +65,8 @@
       await loadScript('js/explorer.js');
       await loadScript('js/content.js');
       await loadScript('js/autocheck.js');
+      // Replaces the Publish Check / Live Check runner of js/checks-ui.js with the editor's review.
+      await loadScript('js/pagereview.js');
       const email = await KR.requireLogin();
       const name = KR.$('#userName');
       name.value = email;
