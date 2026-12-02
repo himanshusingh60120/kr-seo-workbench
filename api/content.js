@@ -1,23 +1,30 @@
 'use strict';
 
-// Content check: the log, and the Wikipedia / Wiktionary lookups when the browser cannot make them itself.
+// Content check: the log, and the free lookups when the browser cannot make them itself.
 // The check itself (keywords, US English spelling, company names, repeated sentences, spacing) runs in the browser
-// with a dictionary, plain rules and free Wikipedia and Wiktionary lookups. No AI is used. It runs in the Content
-// tab and, since js/autocheck.js, also beside the RD and DM tabs (those entries carry "(RD tab)" or "(DM tab)").
+// with a dictionary, plain rules and free lookups. No AI is used. It runs in the Content tab and, since
+// js/autocheck.js, also beside the RD and DM tabs (those entries carry "(RD tab)" or "(DM tab)").
 // - save: adds one row to the "Content" sheet tab: when, who (the signed-in email), the name given to the content,
 //   and the findings. The findings go in the "Notes" column: a summary line, then one line per finding in the
 //   same format as the other checks: N. [severity] Section: problem -> fix | "quote"
 // - list / get: the saved checks, newest first, so the team can read who checked what and what was found.
-// - wiki: asks Wikipedia's or Wiktionary's public search for the browser. Used only when the browser's own
-//   request failed (a network or browser block). It can reach those two sites and nothing else.
+// - wiki: asks one of the free lookup sources for the browser: Wikipedia, Wiktionary, Wikidata or the GLEIF
+//   register of legal company names. Used only when the browser's own request failed (a network or browser
+//   block). It can reach those four addresses and nothing else.
 // Everyone signed in can use this (it is not limited to the check team).
 
 const { handler, HttpError, nowIST, cap, fetchWithTimeout } = require('../lib/http');
 const sheets = require('../lib/sheets');
 
 // Wikimedia asks automated requests to say who they are.
-const WIKI_UA = 'KR-SEO-Workbench/1.0 (https://www.kingsresearch.com; hsingh@kingsresearch.com)';
-const WIKI_SITES = { wikipedia: 'https://en.wikipedia.org/w/api.php', wiktionary: 'https://en.wiktionary.org/w/api.php' };
+const LOOKUP_UA = 'KR-SEO-Workbench/1.0 (https://www.kingsresearch.com; hsingh@kingsresearch.com)';
+// Each source: its address, and how a question to it must start. public/js/content.js has the same list.
+const LOOKUP_SITES = {
+  wikipedia: { url: 'https://en.wikipedia.org/w/api.php?format=json&', start: 'action=query&' },
+  wiktionary: { url: 'https://en.wiktionary.org/w/api.php?format=json&', start: 'action=query&' },
+  wikidata: { url: 'https://www.wikidata.org/w/api.php?format=json&', start: 'action=wbsearchentities&' },
+  gleif: { url: 'https://api.gleif.org/api/v1/fuzzycompletions?', start: 'field=entity.legalName&q=' }
+};
 
 function count(v) { return Math.max(0, Math.round(Number(v) || 0)); }
 
@@ -73,16 +80,16 @@ module.exports = handler({
     };
   },
 
-  // One read-only question to Wikipedia or Wiktionary, asked by the server for the browser.
-  // site: 'wikipedia' | 'wiktionary'; query: the part of the address after "format=json&", starting "action=query&".
+  // One read-only question to a lookup source, asked by the server for the browser.
+  // site: a key of LOOKUP_SITES; query: the rest of the address, which must start the way that source expects.
   async wiki(b) {
-    const base = WIKI_SITES[String(b.site || '')];
+    const site = LOOKUP_SITES[String(b.site || '')];
     const query = String(b.query || '');
-    if (!base) throw new HttpError(400, 'Unknown lookup site.');
-    if (!/^action=query&[\w=&%.|:*+\-~!'()]+$/.test(query) || query.length > 4000) throw new HttpError(400, 'This lookup is not allowed.');
+    if (!site) throw new HttpError(400, 'Unknown lookup source.');
+    if (query.indexOf(site.start) !== 0 || !/^[\w=&%.|:*+\-~!'()]+$/.test(query) || query.length > 4000) throw new HttpError(400, 'This lookup is not allowed.');
     let r;
     try {
-      r = await fetchWithTimeout(base + '?format=json&' + query, { headers: { 'User-Agent': WIKI_UA, 'Api-User-Agent': WIKI_UA, Accept: 'application/json' } }, 12000);
+      r = await fetchWithTimeout(site.url + query, { headers: { 'User-Agent': LOOKUP_UA, 'Api-User-Agent': LOOKUP_UA, Accept: 'application/vnd.api+json, application/json' } }, 12000);
     } catch (e) {
       throw new HttpError(504, e.name === 'AbortError' ? 'no answer in 12 seconds' : e.message);
     }
