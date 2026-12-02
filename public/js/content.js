@@ -4,12 +4,19 @@
    - Keywords: the report's primary and must-use keywords (found automatically, see js/autocheck.js) must be in
      the text. A missing approved keyword is an error; a missing suggested keyword is a warning.
    - Spelling, against a US English dictionary (Typo.js with the en_US Hunspell dictionary, loaded in the browser).
+     A general dictionary does not know every industry term ("beneficiation", "testwork", "benchtop"), so a word
+     it does not know is looked up before it is flagged: Wiktionary (is it an English word, or a listed
+     misspelling?) and then Wikipedia (is the exact word used in many articles?). A word that passes is accepted
+     as a real term, remembered in this browser, and not flagged. A British spelling ("colour") is always flagged,
+     with the US spelling as the fix.
    - Company names: the names in the key players list (and names ending in Inc., Ltd, Corporation ...) are never
      spell-checked as ordinary words. Each key player is looked up in Wikipedia's free search: found with the same
      spelling, found with a different spelling (flagged), or not on Wikipedia (shown, not counted as an error).
      A company written differently in the text and in the key players list is flagged too.
    - Repeated sentences (the same sentence pasted or written twice) and repeated words ("the the").
    - Spacing: double spaces, a space before punctuation, a missing space after punctuation, spaces inside brackets.
+   Wikipedia and Wiktionary are asked from the browser; if the browser cannot reach them (a network or browser
+   block), the server asks instead (api/content.js "wiki"), and the real reason is shown if both fail.
    Every problem is highlighted in the text. Each check is logged to the "Content" sheet tab with who ran it, when,
    and the findings; the log is listed at the bottom of the Content tab.
    To avoid false alarms, names are left alone: words in capitals (CAGR), words with a capital inside (iPhone),
@@ -22,12 +29,13 @@
 
   // The spelling dictionary (free, open source). It is fetched once per page load, on the first check.
   const TYPO_BASE = 'https://cdn.jsdelivr.net/npm/typo-js@1.3.2/';
-  // Wikipedia's search (free, no key). Used only to look up company names.
-  const WIKI = 'https://en.wikipedia.org/w/api.php?action=query&list=search&format=json&origin=*&srlimit=5&srinfo=suggestion&srprop=&srsearch=';
   const IGNORE_KEY = 'kr_ct_ignore';
+  const TERMS_KEY = 'kr_ct_terms';
   const MAX_LISTED = 150;
   const MAX_COMPANIES = 40;
-  const C = { dict: null, loading: null, log: [] };
+  // A word that the exact-word search finds in at least this many Wikipedia articles is a real term, not a typo.
+  const MIN_ARTICLES = 30;
+  const C = { dict: null, loading: null, log: [], viaServer: false };
 
   const STYLE = {
     spelling: 'background:#FFE3E3;box-shadow:inset 0 -2px 0 #E5484D;border-radius:2px',
@@ -39,18 +47,18 @@
   const ORDER = ['keyword', 'spelling', 'name', 'repeat', 'spacing'];
 
   // Correct industry words that an everyday dictionary may not have.
-  const ALLOW = new Set(('aftermarket agritech agrochemical agrochemicals analytics automaker automakers biobanking biofuel biofuels biogas ' +
+  const ALLOW = new Set(('aftermarket agritech agrochemical agrochemicals analytics automaker automakers benchtop beneficiation biobanking biofuel biofuels biogas ' +
     'biologics biomanufacturing biomarker biomarkers biopharma biopharmaceutical biopharmaceuticals bioplastic bioplastics bioprocessing ' +
-    'biosimilar biosimilars biotech blockchain chatbot chatbots cobot cobots cosmeceutical cosmeceuticals cyberattack cyberattacks ' +
+    'biosimilar biosimilars biotech blockchain brownfield chatbot chatbots cobot cobots comminution cosmeceutical cosmeceuticals cyberattack cyberattacks ' +
     'cybersecurity datacenter datacenters decarbonization deepwater digitalization downhole drillship drillships drivetrain ecommerce edtech ' +
-    'elastomer elastomers electrification exoskeleton exoskeletons fintech foodservice genomics geospatial gbps ghz gwh healthcare ' +
+    'elastomer elastomers electrification exoskeleton exoskeletons feedstock feedstocks fintech foodservice frac genomics geospatial gbps ghz greenfield gwh healthcare ' +
     'hydrocracking hyperscale hyperscaler hyperscalers immunotherapy immunotherapies infotainment insurtech interoperability kbps khz kph ' +
-    'kwh lidar lifecycle mbps mechatronics medtech mhz microgrid microgrids midstream monetization mph mwh nanotechnology nearshoring ' +
-    'neobank neobanks nonwoven nonwovens nutraceutical nutraceuticals offshoring oilfield oilfields omnichannel onboarding onshore ' +
-    'petrochemical petrochemicals pharmacovigilance photovoltaic photovoltaics policymakers polyolefin polyolefins powertrain ppm proptech ' +
+    'kwh leachate lidar lifecycle mbps mechatronics medtech mhz microgrid microgrids midstream monetization mph mwh nanotechnology nearshoring ' +
+    'neobank neobanks nonwoven nonwovens nutraceutical nutraceuticals offshoring offtake offtakes oilfield oilfields omnichannel onboarding onshore ' +
+    'petrochemical petrochemicals pharmacovigilance photovoltaic photovoltaics policymakers polyolefin polyolefins powertrain ppm proppant proppants proptech ' +
     'proteomics recyclability regasification regtech reshoring roadmap rpm scalability scalable smartphone smartphones startup startups ' +
-    'subsea subsegment subsegments telehealth teleconsultation telematics telemedicine theranostics thermoplastic thermoplastics ' +
-    'traceability underserved upcycling upskilling wearables wellbore wellbores wellhead wellheads workflow workflows').split(' '));
+    'subsea subsegment subsegments tailings telehealth teleconsultation telematics telemedicine testwork theranostics thermoplastic thermoplastics ' +
+    'tonne tonnes traceability underserved upcycling upskilling wearables wellbore wellbores wellhead wellheads workflow workflows').split(' '));
 
   // First parts of hyphenated words that are not words on their own ("non-invasive", "co-founder").
   const PREFIX = new Set(('non pre post co re anti multi semi bio micro nano sub inter intra mid eco geo cyber tele agri agro hydro electro ' +
@@ -58,6 +66,16 @@
 
   // Words that are part of a company's legal form, not of its name.
   const LEGAL = new Set('inc incorporated ltd limited llc plc corp corporation company co ag ab se sa spa gmbh kgaa nv bv asa oyj pvt group holdings the and'.split(' '));
+
+  // British spellings that no simple rule turns into the US form. ("tonne" is a unit, not a British spelling.)
+  const BRITISH = new Map(Object.entries({
+    aluminium: 'aluminum', tyre: 'tire', tyres: 'tires', cheque: 'check', cheques: 'checks', plough: 'plow', sceptical: 'skeptical', storey: 'story', storeys: 'stories',
+    kerb: 'curb', aeroplane: 'airplane', aeroplanes: 'airplanes', programme: 'program', programmes: 'programs', mould: 'mold', moulds: 'molds', moulding: 'molding',
+    moulded: 'molded', ageing: 'aging', artefact: 'artifact', artefacts: 'artifacts', draught: 'draft', jewellery: 'jewelry', manoeuvre: 'maneuver', speciality: 'specialty',
+    whilst: 'while', amongst: 'among', learnt: 'learned', licence: 'license', licences: 'licenses', defence: 'defense', offence: 'offense', pretence: 'pretense',
+    practise: 'practice', enrol: 'enroll', fulfil: 'fulfill', fulfilment: 'fulfillment', skilful: 'skillful', instalment: 'installment', instalments: 'installments',
+    judgement: 'judgment', acknowledgement: 'acknowledgment', cosy: 'cozy'
+  }));
 
   // ---------- the dictionary ----------
   function loadScript(src) {
@@ -94,14 +112,41 @@
     return C.loading;
   }
 
-  // Words this person chose to ignore (kept in this browser).
-  function ignored() {
-    try { return new Set(JSON.parse(KR.store.get(IGNORE_KEY, '[]') || '[]')); } catch (e) { return new Set(); }
+  // Word lists kept in this browser: words this person chose to ignore, and terms Wiktionary or Wikipedia confirmed.
+  function stored(key) {
+    try { return new Set(JSON.parse(KR.store.get(key, '[]') || '[]')); } catch (e) { return new Set(); }
   }
-  function addIgnored(word) {
-    const s = ignored();
-    s.add(String(word || '').toLowerCase());
-    KR.store.set(IGNORE_KEY, JSON.stringify(Array.from(s).slice(-3000)));
+  function store(key, words) {
+    const s = stored(key);
+    (words || []).forEach((w) => s.add(String(w || '').toLowerCase()));
+    KR.store.set(key, JSON.stringify(Array.from(s).slice(-4000)));
+  }
+
+  // ---------- Wikipedia and Wiktionary ----------
+  // Asked from the browser first. If the browser cannot reach them, the server asks instead; once that has been
+  // needed, the server is used for the rest of the page load.
+  async function wikiJson(site, query) {
+    let first = '';
+    if (!C.viaServer) {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 8000);
+      try {
+        const r = await fetch('https://en.' + site + '.org/w/api.php?format=json&origin=*&' + query, { signal: ctrl.signal });
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        return await r.json();
+      } catch (e) {
+        first = e.name === 'AbortError' ? 'no answer in 8 seconds' : e.message;
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    try {
+      const r = await KR.api('content', 'wiki', { site, query });
+      C.viaServer = true;
+      return r.data || {};
+    } catch (e) {
+      throw new Error((first ? 'from this browser: ' + first + '; ' : '') + 'from the server: ' + e.message);
+    }
   }
 
   // ---------- reading the text ----------
@@ -163,9 +208,26 @@
   function known(d, w, ign) {
     const lw = w.toLowerCase();
     if (ALLOW.has(lw) || ign.has(lw)) return true;
+    if (BRITISH.has(lw)) return false;
     if (d.check(w) || (lw !== w && d.check(lw))) return true;
     if (/'s$/.test(lw) && w.length > 4) return known(d, w.slice(0, -2), ign);
     return false;
+  }
+
+  // The US spelling of a British word, or ''. A rule only counts when its result is a word in the US dictionary.
+  function usForm(d, word) {
+    const w = String(word || '').toLowerCase();
+    if (BRITISH.has(w)) return BRITISH.get(w);
+    const tries = [
+      w.replace(/our(s|ed|ing|able|ite|ites|ful|less|ly|hood|er|ers|al|ist|ists)?$/, 'or$1'), w.replace(/isation(s?)$/, 'ization$1'),
+      w.replace(/is(e|es|ed|ing|er|ers)$/, 'iz$1'), w.replace(/ys(e|es|ed|ing)$/, 'yz$1'), w.replace(/([tb])re(s?)$/, '$1er$2'),
+      w.replace(/([tb])red$/, '$1ered'), w.replace(/ll(ed|ing|er|ers)$/, 'l$1'), w.replace(/ogue(s?)$/, 'og$1'),
+      w.length >= 7 ? w.replace(/ae/, 'e') : w, w.length >= 7 ? w.replace(/oe/, 'e') : w, w.replace(/sulph/, 'sulf'), w.replace(/mme(s?)$/, 'm$1')
+    ];
+    for (const t of tries) {
+      if (t !== w && t.length > 2 && d.check(t)) return t;
+    }
+    return '';
   }
 
   const ABBR_RE = /(?:\b(?:U\.S|U\.K|U\.A\.E|E\.U|Inc|Ltd|Corp|Co|Dr|Mr|Mrs|Ms|St|No|vs|approx|est|Jr|Sr|Pvt|Plc|Bros|e\.g|i\.e|Fig)|\b[A-Z])\.$/;
@@ -197,6 +259,45 @@
     const a = Math.max(0, s - 30);
     const b = Math.min(line.length, e + 30);
     return (a > 0 ? '...' : '') + line.slice(a, b).trim() + (b < line.length ? '...' : '');
+  }
+
+  // ---------- is an unknown word a real term? ----------
+  // words: lower-case words the dictionary does not know. Returns Map word -> { status: 'ok', how } for real
+  // terms and { status: 'misspelling' } for words Wiktionary lists as a misspelling. Other words are left out.
+  async function lookupTerms(words) {
+    const out = new Map();
+    const cats = 'Category:English lemmas|Category:English non-lemma forms|Category:English misspellings';
+    for (const batch of KR.chunk(words, 20)) {
+      const titles = [];
+      batch.forEach((w) => { titles.push(w); if (/s$/.test(w) && w.length > 4) titles.push(w.slice(0, -1)); });
+      const j = await wikiJson('wiktionary', 'action=query&prop=categories&cllimit=max&clcategories=' + encodeURIComponent(cats) + '&titles=' + encodeURIComponent(titles.join('|')));
+      const pages = (j.query && j.query.pages) || {};
+      const info = new Map();
+      Object.keys(pages).forEach((id) => {
+        const p = pages[id] || {};
+        const c = (p.categories || []).map((x) => String(x.title || ''));
+        info.set(String(p.title || '').toLowerCase(), {
+          miss: c.indexOf('Category:English misspellings') >= 0,
+          word: c.some((t) => /English (?:lemmas|non-lemma forms)$/.test(t))
+        });
+      });
+      batch.forEach((w) => {
+        const a = info.get(w) || {};
+        const b = /s$/.test(w) ? (info.get(w.slice(0, -1)) || {}) : {};
+        if (a.word || b.word) out.set(w, { status: 'ok', how: 'an English word in Wiktionary' });
+        else if (a.miss) out.set(w, { status: 'misspelling' });
+      });
+    }
+    // Not in Wiktionary: is the exact word used widely on Wikipedia?
+    const rest = words.filter((w) => !out.has(w)).slice(0, 15);
+    await KR.runLimited(rest.map((w) => async () => {
+      try {
+        const j = await wikiJson('wikipedia', 'action=query&list=search&srlimit=1&srinfo=totalhits&srprop=&srsearch=' + encodeURIComponent('"' + w + '"'));
+        const hits = Number(((j.query || {}).searchinfo || {}).totalhits) || 0;
+        if (hits >= MIN_ARTICLES) out.set(w, { status: 'ok', how: 'used in ' + hits.toLocaleString('en-US') + ' Wikipedia articles' });
+      } catch (e) { /* the word simply stays flagged */ }
+    }), 3);
+    return out;
   }
 
   // ---------- keywords ----------
@@ -322,36 +423,26 @@
     return Array.from(map.values());
   }
 
-  async function wikiSearch(q) {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 8000);
-    try {
-      const r = await fetch(WIKI + encodeURIComponent(q), { signal: ctrl.signal });
-      if (!r.ok) throw new Error('HTTP ' + r.status);
-      const j = await r.json();
-      const qy = j.query || {};
-      return { titles: (qy.search || []).map((x) => String(x.title || '')), suggestion: String((qy.searchinfo || {}).suggestion || '') };
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-
   // Looks one company up. "Verified" = Wikipedia has a page with this spelling. "Check spelling" = it has a page
   // one or two letters away. "Not found" = no page, which is normal for smaller companies.
   async function verifyOne(c) {
-    let r;
+    let titles = [];
+    let suggestion = '';
     try {
-      r = await wikiSearch(searchName(c.name));
+      const j = await wikiJson('wikipedia', 'action=query&list=search&srlimit=5&srinfo=suggestion&srprop=&srsearch=' + encodeURIComponent(searchName(c.name)));
+      const qy = j.query || {};
+      titles = (qy.search || []).map((x) => String(x.title || ''));
+      suggestion = String((qy.searchinfo || {}).suggestion || '');
     } catch (e) {
       c.status = 'Not checked';
-      c.note = 'Wikipedia could not be reached.';
+      c.note = 'Wikipedia could not be asked (' + e.message + ').';
       return;
     }
-    const cands = r.titles.map((t) => ({ t, k: coreKey(t) })).filter((x) => x.k);
+    const cands = titles.map((t) => ({ t, k: coreKey(t) })).filter((x) => x.k);
     const exact = cands.find((x) => x.k === c.key) || cands.find((x) => x.k.indexOf(c.key + ' ') === 0);
     if (exact) { c.status = 'Verified'; c.match = exact.t; return; }
     let near = cands.find((x) => close(x.k, c.key));
-    if (!near && r.suggestion && close(coreKey(r.suggestion), c.key)) near = { t: r.suggestion };
+    if (!near && suggestion && close(coreKey(suggestion), c.key)) near = { t: suggestion };
     if (near) { c.status = 'Check spelling'; c.match = near.t; return; }
     c.status = 'Not found';
   }
@@ -374,7 +465,9 @@
   // ---------- the check ----------
   // kws = the report's keywords (see keywordPart), or null when the keywords are checked elsewhere (the RD tab).
   function analyse(text, d, kws) {
-    const ign = ignored();
+    // Words to leave alone: the ones this person ignored and the terms Wiktionary or Wikipedia confirmed.
+    const ign = stored(IGNORE_KEY);
+    stored(TERMS_KEY).forEach((w) => ign.add(w));
     const lines = String(text || '').replace(/\r\n?/g, '\n').split('\n').map(clean);
     const spans = lines.map(urlSpans);
     const titles = lines.map(titleLike);
@@ -431,10 +524,18 @@
     }));
     const spelling = Array.from(bad.values()).map((b) => {
       const first = b.marks[0];
+      const times = b.marks.length > 1 ? ' (used ' + b.marks.length + ' times)' : '';
       b.quote = context(lines[first.line], first.s, first.e);
-      b.problem = '"' + b.word + '" is not in the US English dictionary' + (b.marks.length > 1 ? ' (used ' + b.marks.length + ' times)' : '') +
-        (b.severity === 'check' ? '. It starts a sentence, so it may be a name.' : '.');
-      b.fix = '';
+      b.us = usForm(d, b.word);
+      if (b.us) {
+        // A British spelling is a definite error, wherever it stands in the sentence.
+        b.severity = 'error';
+        b.problem = '"' + b.word + '" is a British spelling' + times + '.';
+        b.fix = 'Use the US spelling "' + b.us + '".';
+      } else {
+        b.problem = '"' + b.word + '" is not in the US English dictionary' + times + (b.severity === 'check' ? '. It starts a sentence, so it may be a name.' : '.');
+        b.fix = '';
+      }
       return b;
     }).sort((a, b) => (a.severity === b.severity ? b.marks.length - a.marks.length : (a.severity === 'error' ? -1 : 1)));
 
@@ -506,7 +607,7 @@
     });
 
     return finalise({
-      text, kws: kws || null, lines, companies, kwRows: kw.rows,
+      text, kws: kws || null, lines, companies, kwRows: kw.rows, terms: [],
       base: kw.issues.concat(spelling, names, repeated, spacing),
       words: (String(text || '').match(/[A-Za-z0-9][A-Za-z0-9'&.-]*/g) || []).length
     });
@@ -527,7 +628,7 @@
   }
 
   function setFix(it) {
-    if (it.type !== 'spelling') return;
+    if (it.type !== 'spelling' || it.us) return;
     const sug = (it.suggestions || []).filter(Boolean);
     it.fix = sug.length ? 'Did you mean: ' + sug.join(', ') + '?' : 'Correct the spelling. If it is a correct term or a name, click "Ignore word".';
   }
@@ -541,7 +642,30 @@
     s.done('US English dictionary ready');
     s = prog.step('Checking spelling, repeated sentences and spacing...');
     await KR.sleep(30);
-    const res = analyse(text, d, o.keywords || null);
+    let res = analyse(text, d, o.keywords || null);
+
+    // Words the dictionary does not know are looked up before they are flagged.
+    const unknown = res.issues.filter((it) => it.type === 'spelling' && !it.us && it.severity === 'error').map((it) => it.word.toLowerCase()).slice(0, 40);
+    let accepted = [];
+    let listed = new Map();
+    if (unknown.length) {
+      const st = prog.step('Looking up ' + unknown.length + ' word' + (unknown.length === 1 ? '' : 's') + ' the dictionary does not know (Wiktionary, Wikipedia)...');
+      try {
+        listed = await lookupTerms(unknown);
+        accepted = unknown.filter((w) => (listed.get(w) || {}).status === 'ok').map((w) => ({ word: w, how: listed.get(w).how }));
+        if (accepted.length) {
+          store(TERMS_KEY, accepted.map((x) => x.word));
+          res = analyse(text, d, o.keywords || null);
+        }
+        st.done(accepted.length ? 'Accepted as real terms: ' + accepted.map((x) => x.word).join(', ') : 'None of those words was found as a real term, so they stay flagged');
+      } catch (e) {
+        st.fail('Unknown words could not be looked up (' + e.message + '), so they stay flagged. Use "Ignore word" for correct terms.');
+      }
+    }
+    res.terms = accepted;
+    res.issues.forEach((it) => {
+      if (it.type === 'spelling' && (listed.get(it.word.toLowerCase()) || {}).status === 'misspelling') it.problem += ' Wiktionary lists it as a common misspelling.';
+    });
     const c = res.counts;
     s.done('Checked ' + res.words.toLocaleString('en-US') + ' words: ' + (res.kws ? c.keywords + ' keyword, ' : '') + c.spelling + ' spelling, ' + c.repeated + ' repeated, ' + c.spacing + ' spacing');
 
@@ -554,15 +678,15 @@
         await verifyOne(co);
         done++;
         st.set('Looking up company names on Wikipedia... ' + done + '/' + todo.length);
-      }), 4);
+      }), 3);
       finalise(res);
       const n = (status) => todo.filter((co) => co.status === status).length;
       const failed = n('Not checked');
-      if (failed === todo.length) s.fail('Company names were not looked up: Wikipedia could not be reached.');
-      else s.done('Company names: ' + n('Verified') + ' found, ' + n('Check spelling') + ' to check, ' + n('Not found') + ' not on Wikipedia' + (failed ? ', ' + failed + ' not looked up' : ''));
+      if (failed === todo.length) s.fail('Company names were not looked up. ' + (todo[0].note || 'Wikipedia could not be asked.'));
+      else s.done('Company names: ' + n('Verified') + ' found, ' + n('Check spelling') + ' to check, ' + n('Not found') + ' not on Wikipedia' + (failed ? ', ' + failed + ' not looked up' : '') + (C.viaServer ? ' (asked through the server)' : ''));
     }
 
-    const need = res.issues.filter((it) => it.type === 'spelling' && it.word.length <= 14).slice(0, 30);
+    const need = res.issues.filter((it) => it.type === 'spelling' && !it.us && it.word.length <= 14).slice(0, 30);
     if (need.length) {
       s = prog.step('Looking up suggested spellings...');
       for (let i = 0; i < need.length; i++) {
@@ -581,6 +705,7 @@
     const oldSug = new Map(old.issues.filter((it) => it.type === 'spelling').map((it) => [it.word.toLowerCase(), it.suggestions]));
     const oldCo = new Map((old.companies || []).map((co) => [co.key, co]));
     const res = analyse(old.text, C.dict, old.kws);
+    res.terms = old.terms || [];
     res.companies.forEach((co) => {
       const o = oldCo.get(co.key);
       if (o) { co.status = o.status; co.match = o.match; co.note = o.note; }
@@ -618,7 +743,7 @@
     const jump = it.marks && it.marks.length;
     return '<div class="issue" data-ci="' + ci + '"' + (jump ? ' style="cursor:pointer" title="Click to see it in the text"' : '') + '><span class="sev ' + esc(it.severity) + '">' + esc(it.severity) + '</span>' +
       '<span class="sec">' + esc(it.section) + '</span>' +
-      (it.type === 'spelling' ? '<button type="button" class="btn tiny ghost" style="float:right" data-ctign="' + esc(it.word) + '" title="Stop flagging this word in this browser">Ignore word</button>' : '') +
+      (it.type === 'spelling' && !it.us ? '<button type="button" class="btn tiny ghost" style="float:right" data-ctign="' + esc(it.word) + '" title="Stop flagging this word in this browser">Ignore word</button>' : '') +
       '<div>' + esc(it.problem) + '</div>' +
       (it.quote ? '<div class="quote">' + esc(it.quote) + '</div>' : '') +
       (it.fix ? '<div class="fix">Fix: ' + esc(it.fix) + '</div>' : '') + '</div>';
@@ -648,6 +773,13 @@
       rows.map((r) => '<tr><td><b>' + esc(r.kw) + '</b></td><td>' + esc(r.type) + '</td>' + (hasVol ? '<td>' + KR.fmtNum(r.sv) + '</td>' : '') +
         '<td>' + (r.count ? r.count : '<span class="tag bad">' + (r.type === 'Secondary' ? 'Not used' : 'Missing') + '</span>') + '</td></tr>').join('') +
       '</tbody></table></div>';
+  }
+
+  function termsHtml(res) {
+    const list = res.terms || [];
+    if (!list.length) return '';
+    return '<p class="note">Looked up and accepted as real terms, so not flagged: ' + list.map((x) => '<b>' + esc(x.word) + '</b> (' + esc(x.how) + ')').join(', ') +
+      '. They are remembered in this browser.</p>';
   }
 
   function companyStatus(c) {
@@ -682,14 +814,14 @@
         '<div class="summary">' + cell(res.words.toLocaleString('en-US'), 'Words') + (res.kws ? cell(c.keywords, 'Keywords missing', c.keywords > 0) : '') +
         cell(c.spelling, 'Spelling', c.spelling > 0) + cell(c.names, 'Company names', c.names > 0) +
         cell(c.repeated, 'Repeated sentences or words', c.repeated > 0) + cell(c.spacing, 'Spacing', c.spacing > 0) + '</div>' +
-        '<p class="hint">Checked with a US English dictionary, plain rules and a Wikipedia lookup of the company names. No AI was used.</p>') +
+        '<p class="hint">Checked with a US English dictionary, plain rules, and Wiktionary and Wikipedia lookups for unknown words and company names. No AI was used.</p>') +
       (res.kws ? card('Keywords', keywordsHtml(res)) : '') +
       card('Content with the errors highlighted',
         '<p class="hint">' + swatch('spelling', 'Spelling') + ' ' + swatch('name', 'Company name') + ' ' + swatch('repeat', 'Repeated') + ' ' + swatch('spacing', 'Spacing') +
         ' &nbsp;Hover over a highlight to read the problem, or click an issue below to jump to it.</p>' +
         '<div id="' + prefix + 'Highlight" class="kr-preview" style="max-height:640px">' + text + '</div>') +
-      card('Spelling (US English)', listHtml(res, 'spelling', 'No spelling errors found.') +
-        '<p class="hint">Names are not spell-checked as ordinary words: company names, words in capitals, capitalised words in the middle of a sentence, and headings or lists in title case. "Ignore word" is remembered in this browser only.</p>') +
+      card('Spelling (US English)', termsHtml(res) + listHtml(res, 'spelling', 'No spelling errors found.') +
+        '<p class="hint">A word the dictionary does not know is flagged only if it is also not an English word in Wiktionary and not widely used on Wikipedia. Names are not spell-checked as ordinary words: company names, words in capitals, capitalised words in the middle of a sentence, and headings or lists in title case. "Ignore word" is remembered in this browser only.</p>') +
       card('Company names', (c.names ? listHtml(res, 'name', '') : '<p class="ok-msg">No company name problems found.</p>') + companiesHtml(res)) +
       card('Repeated sentences and words', listHtml(res, 'repeat', 'No sentence or word is repeated.')) +
       card('Spacing', listHtml(res, 'spacing', 'No spacing problems found.'));
@@ -717,7 +849,7 @@
       if (ig) {
         if (!V.last || !C.dict) return;
         const word = ig.getAttribute('data-ctign');
-        addIgnored(word);
+        store(IGNORE_KEY, [word]);
         V.show(recheck(V.last));
         KR.toast('"' + word + '" will no longer be flagged in this browser.', 'ok');
         return;
@@ -736,13 +868,14 @@
       (list.length > MAX_LISTED ? '\n(' + (list.length - MAX_LISTED) + ' more findings were not listed.)' : '');
     if (res.kws) out += '\nKeywords checked (' + (res.kws.source === 'research' ? 'Research List' : res.kws.source === 'mangools' ? 'new keyword, suggested from Mangools' : 'new keyword, standard report searches') + '): ' +
       (res.kwRows || []).map((r) => r.kw + ' [' + r.type + '] x' + r.count).join('; ') + '.';
+    if ((res.terms || []).length) out += '\nUnknown words accepted as real terms: ' + res.terms.map((x) => x.word + ' (' + x.how + ')').join('; ') + '.';
     const by = (status) => (res.companies || []).filter((c) => c.status === status).map((c) => c.name);
     const found = by('Verified');
     const missing = by('Not found');
     const skipped = by('Not checked');
     if (found.length) out += '\nCompany names found on Wikipedia: ' + found.join('; ') + '.';
     if (missing.length) out += '\nCompany names not on Wikipedia (not counted as errors): ' + missing.join('; ') + '.';
-    if (skipped.length) out += '\nCompany names not looked up (Wikipedia could not be reached): ' + skipped.join('; ') + '.';
+    if (skipped.length) out += '\nCompany names not looked up (Wikipedia could not be asked): ' + skipped.join('; ') + '.';
     return out.trim();
   }
 
