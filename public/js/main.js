@@ -1,7 +1,8 @@
 'use strict';
 /* Starts the app once every script is loaded: loads the sign-in, issue-decision, in-house keyword, check results,
-   API credits and keyword ideas scripts, asks the person to sign in, finds out what they may do (run checks,
-   see the credit counter), and only then opens the tool. The name box at the top right shows the signed-in email. */
+   API credits, keyword ideas and content check scripts, asks the person to sign in, finds out what they may do
+   (run checks, see the credit counter), and only then opens the tool. The name box at the top right shows the
+   signed-in email. */
 (function () {
   const KR = window.KR;
 
@@ -34,6 +35,7 @@
       await loadScript('js/results.js');
       await loadScript('js/credits.js');
       await loadScript('js/explorer.js');
+      await loadScript('js/content.js');
       const email = await KR.requireLogin();
       const name = KR.$('#userName');
       name.value = email;
@@ -60,6 +62,7 @@
       KR.initResults();
       KR.initCredits();
       KR.initExplorer();
+      KR.initContent();
       KR.applyRoles();
     } catch (e) {
       document.body.insertAdjacentHTML('afterbegin', '<p style="margin:0;padding:12px 16px;background:#FDE8E8;color:#B42318;font-family:Roboto,Arial,sans-serif">' + KR.esc(e.message) + '</p>');
