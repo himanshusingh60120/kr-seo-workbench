@@ -1,8 +1,8 @@
 'use strict';
 /* Starts the app once every script is loaded: loads the sign-in, issue-decision, in-house keyword, check results,
-   API credits, keyword ideas and content check scripts, asks the person to sign in, finds out what they may do
-   (run checks, see the credit counter), and only then opens the tool. The name box at the top right shows the
-   signed-in email. */
+   API credits, keyword ideas, content check and automatic-keyword scripts, asks the person to sign in, finds out
+   what they may do (run checks, see the credit counter), and only then opens the tool. The name box at the top
+   right shows the signed-in email. */
 (function () {
   const KR = window.KR;
 
@@ -41,6 +41,19 @@
     label.insertAdjacentElement('afterend', note);
   }
 
+  // The keyword boxes are now filled from the pasted content, so their labels say so.
+  function markAutoBoxes() {
+    [['#rdPrimary', 'found from the pasted RD'], ['#dmKeyword', 'found from the pasted content if left empty']].forEach((pair) => {
+      const box = KR.$(pair[0]);
+      const label = box ? box.closest('label') : null;
+      if (!label || label.querySelector('.kr-auto')) return;
+      const s = document.createElement('span');
+      s.className = 'hint kr-auto';
+      s.textContent = ' (' + pair[1] + ')';
+      label.insertBefore(s, box);
+    });
+  }
+
   async function start() {
     try {
       dropOldSavedResults();
@@ -51,6 +64,7 @@
       await loadScript('js/credits.js');
       await loadScript('js/explorer.js');
       await loadScript('js/content.js');
+      await loadScript('js/autocheck.js');
       const email = await KR.requireLogin();
       const name = KR.$('#userName');
       name.value = email;
@@ -79,6 +93,8 @@
       KR.initCredits();
       KR.initExplorer();
       KR.initContent();
+      KR.initAutoCheck();
+      markAutoBoxes();
       KR.applyRoles();
     } catch (e) {
       document.body.insertAdjacentHTML('afterbegin', '<p style="margin:0;padding:12px 16px;background:#FDE8E8;color:#B42318;font-family:Roboto,Arial,sans-serif">' + KR.esc(e.message) + '</p>');
