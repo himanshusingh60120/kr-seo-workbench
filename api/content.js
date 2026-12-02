@@ -1,14 +1,14 @@
 'use strict';
 
-// Content tab: the log of content checks.
-// The check itself (US English spelling, company names, repeated sentences, spacing) runs in the browser with a
-// dictionary, plain rules and a Wikipedia lookup. No AI and no paid service is used, so nothing here is counted
-// in "API Usage".
+// Content check: the log.
+// The check itself (keywords, US English spelling, company names, repeated sentences, spacing) runs in the browser
+// with a dictionary, plain rules and a Wikipedia lookup. No AI is used. It runs in the Content tab and, since
+// js/autocheck.js, also beside the RD and DM tabs (those entries carry "(RD tab)" or "(DM tab)" in the name).
 // - save: adds one row to the "Content" sheet tab: when, who (the signed-in email), the name given to the content,
 //   and the findings. The findings go in the "Notes" column: a summary line, then one line per finding in the
 //   same format as the other checks: N. [severity] Section: problem -> fix | "quote"
 // - list / get: the saved checks, newest first, so the team can read who checked what and what was found.
-// Everyone signed in can use this tab (it is not limited to the check team).
+// Everyone signed in can use this (it is not limited to the check team).
 
 const { handler, HttpError, nowIST, cap } = require('../lib/http');
 const sheets = require('../lib/sheets');
@@ -20,12 +20,13 @@ module.exports = handler({
     const user = String((req && req.user) || '').trim();
     if (!user) throw new HttpError(419, 'Please sign in to continue.');
     const c = b.counts || {};
+    const keywords = count(c.keywords);
     const spelling = count(c.spelling);
     const names = count(c.names);
     const repeated = count(c.repeated);
     const spacing = count(c.spacing);
-    const total = spelling + names + repeated + spacing;
-    const head = 'Content check (no AI) · ' + count(b.words) + ' words · ' + total + ' issue(s): ' +
+    const total = keywords + spelling + names + repeated + spacing;
+    const head = 'Content check (no AI) · ' + count(b.words) + ' words · ' + total + ' issue(s): ' + keywords + ' keyword, ' +
       spelling + ' spelling, ' + names + ' company name, ' + repeated + ' repeated, ' + spacing + ' spacing';
     const findings = String(b.findings || '').trim();
     const at = nowIST();
