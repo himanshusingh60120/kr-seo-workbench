@@ -1,5 +1,8 @@
 'use strict';
-/* Content tab. Loaded by main.js. A box where anyone signed in pastes content, and a check that uses no AI:
+/* Content check (no AI). Loaded by main.js. It powers the Content tab, and js/autocheck.js runs the same check on
+   whatever is pasted in the RD and DM tabs, so the same errors are shown at every level.
+   - Keywords: the report's primary and must-use keywords (found automatically, see js/autocheck.js) must be in
+     the text. A missing approved keyword is an error; a missing suggested keyword is a warning.
    - Spelling, against a US English dictionary (Typo.js with the en_US Hunspell dictionary, loaded in the browser).
    - Company names: the names in the key players list (and names ending in Inc., Ltd, Corporation ...) are never
      spell-checked as ordinary words. Each key player is looked up in Wikipedia's free search: found with the same
@@ -8,10 +11,11 @@
    - Repeated sentences (the same sentence pasted or written twice) and repeated words ("the the").
    - Spacing: double spaces, a space before punctuation, a missing space after punctuation, spaces inside brackets.
    Every problem is highlighted in the text. Each check is logged to the "Content" sheet tab with who ran it, when,
-   and the findings; the log is listed at the bottom of the tab.
+   and the findings; the log is listed at the bottom of the Content tab.
    To avoid false alarms, names are left alone: words in capitals (CAGR), words with a capital inside (iPhone),
    words with accented letters, capitalised words in the middle of a sentence, and capitalised words in headings
-   and lists are not spell-checked. */
+   and lists are not spell-checked.
+   Other scripts use KR.contentCheck: check(text, { prog, keywords }), makeView(box, prefix), save(name, res, prog, view). */
 (function () {
   const KR = window.KR;
   const { $, esc } = KR;
@@ -23,7 +27,7 @@
   const IGNORE_KEY = 'kr_ct_ignore';
   const MAX_LISTED = 150;
   const MAX_COMPANIES = 40;
-  const C = { dict: null, loading: null, last: null, text: '', savedSig: '', log: [] };
+  const C = { dict: null, loading: null, log: [] };
 
   const STYLE = {
     spelling: 'background:#FFE3E3;box-shadow:inset 0 -2px 0 #E5484D;border-radius:2px',
@@ -32,6 +36,7 @@
     spacing: 'background:#FFB8B8;box-shadow:inset 0 -2px 0 #B42318;border-radius:2px'
   };
   const RANK = { spacing: 0, spelling: 1, name: 2, repeat: 3 };
+  const ORDER = ['keyword', 'spelling', 'name', 'repeat', 'spacing'];
 
   // Correct industry words that an everyday dictionary may not have.
   const ALLOW = new Set(('aftermarket agritech agrochemical agrochemicals analytics automaker automakers biobanking biofuel biofuels biogas ' +
@@ -194,6 +199,53 @@
     return (a > 0 ? '...' : '') + line.slice(a, b).trim() + (b < line.length ? '...' : '');
   }
 
+  // ---------- keywords ----------
+  function reEscape(s) { return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
+
+  // Case-insensitive, flexible spaces and hyphens, "and" = "&", singular or plural last word (as in the RD tab).
+  function kwRe(kw) {
+    const words = String(kw || '').toLowerCase().replace(/\s+/g, ' ').trim().split(' ').filter(Boolean);
+    if (!words.length) return null;
+    const pat = words.map((w, i) => {
+      if (w === 'and' || w === '&') return '(?:and|&)';
+      if (i === words.length - 1) {
+        const base = /s$/.test(w) && w.length > 3 ? w.slice(0, -1) : w;
+        return reEscape(base) + '(?:s|es)?';
+      }
+      return reEscape(w);
+    }).join('[\\s\\u00a0-]+');
+    return new RegExp('(?<![A-Za-z0-9])' + pat + '(?![A-Za-z0-9])', 'gi');
+  }
+
+  // k = { name, primary, must: [], secondary: [], source: 'research' | 'mangools' | 'standard', detail: [{ kw, sv }] }.
+  // Returns the count of every keyword and a finding for each missing primary or must-use keyword. Keywords from
+  // the Research List are approved, so a missing one is an error; suggested ones are warnings.
+  function keywordPart(text, k) {
+    if (!k || !k.primary) return { issues: [], rows: [] };
+    const approved = k.source === 'research';
+    const vols = new Map((k.detail || []).map((x) => [String(x.kw || '').toLowerCase(), x.sv]));
+    const seen = new Set();
+    const rows = [];
+    const add = (kw, type) => {
+      const key = String(kw || '').toLowerCase().replace(/\s+/g, ' ').trim();
+      if (!key || seen.has(key)) return;
+      seen.add(key);
+      const re = kwRe(key);
+      rows.push({ kw: key, type, count: re ? (text.match(re) || []).length : 0, sv: vols.has(key) ? vols.get(key) : null });
+    };
+    add(k.primary, 'Primary');
+    (k.must || []).forEach((x) => add(x, 'Must use'));
+    (k.secondary || []).forEach((x) => add(x, 'Secondary'));
+    const issues = rows.filter((r) => r.count === 0 && r.type !== 'Secondary').map((r) => ({
+      type: 'keyword', section: 'Keywords', severity: approved || r.type === 'Primary' ? 'error' : 'warning', marks: [], quote: '',
+      problem: r.type === 'Primary'
+        ? 'The primary keyword "' + r.kw + '" is not used in the content.'
+        : (approved ? 'Must-use keyword "' : 'Suggested must-use keyword "') + r.kw + '" is not used in the content.',
+      fix: r.type === 'Primary' ? 'Use it in the Overview heading and the first paragraph.' : 'Add "' + r.kw + '" naturally to the content.'
+    }));
+    return { issues, rows };
+  }
+
   // ---------- company names ----------
   // A company name reduced to its own words: no accents, no bracketed note, no legal form ("Inc.", "Ltd", "S.p.A.").
   function coreKey(name) {
@@ -320,7 +372,8 @@
   }
 
   // ---------- the check ----------
-  function analyse(text, d) {
+  // kws = the report's keywords (see keywordPart), or null when the keywords are checked elsewhere (the RD tab).
+  function analyse(text, d, kws) {
     const ign = ignored();
     const lines = String(text || '').replace(/\r\n?/g, '\n').split('\n').map(clean);
     const spans = lines.map(urlSpans);
@@ -328,7 +381,8 @@
     let para = 0;
     const paraNo = lines.map((l) => (l.trim() ? ++para : para));
 
-    // 0. Company names. Their words are names, so they are never spell-checked as ordinary words.
+    // 0. Keywords and company names. Company words are names, so they are never spell-checked as ordinary words.
+    const kw = keywordPart(lines.join('\n'), kws);
     const companies = findCompanies(lines);
     const nameWords = new Set();
     companies.forEach((c) => (c.name.match(/[A-Za-z]{3,}/g) || []).forEach((w) => nameWords.add(w.toLowerCase())));
@@ -452,8 +506,8 @@
     });
 
     return finalise({
-      lines, companies,
-      base: spelling.concat(names, repeated, spacing),
+      text, kws: kws || null, lines, companies, kwRows: kw.rows,
+      base: kw.issues.concat(spelling, names, repeated, spacing),
       words: (String(text || '').match(/[A-Za-z0-9][A-Za-z0-9'&.-]*/g) || []).length
     });
   }
@@ -461,15 +515,14 @@
   // Puts the findings in their final order (the company lookup adds its own), numbers them and places the highlights.
   function finalise(res) {
     const all = res.base.concat(lookupIssues(res.companies));
-    const order = ['spelling', 'name', 'repeat', 'spacing'];
     res.issues = [];
-    order.forEach((type) => all.forEach((it) => { if (it.type === type) res.issues.push(it); }));
+    ORDER.forEach((type) => all.forEach((it) => { if (it.type === type) res.issues.push(it); }));
     res.marks = res.lines.map(() => []);
     res.issues.forEach((it, ci) => {
       it.marks.forEach((mk) => res.marks[mk.line].push({ s: mk.s, e: mk.e, type: it.type, ci, title: it.section + ': ' + it.problem }));
     });
     const n = (type) => res.issues.filter((it) => it.type === type).length;
-    res.counts = { spelling: n('spelling'), names: n('name'), repeated: n('repeat'), spacing: n('spacing') };
+    res.counts = { keywords: n('keyword'), spelling: n('spelling'), names: n('name'), repeated: n('repeat'), spacing: n('spacing') };
     return res;
   }
 
@@ -477,6 +530,67 @@
     if (it.type !== 'spelling') return;
     const sug = (it.suggestions || []).filter(Boolean);
     it.fix = sug.length ? 'Did you mean: ' + sug.join(', ') + '?' : 'Correct the spelling. If it is a correct term or a name, click "Ignore word".';
+  }
+
+  // The whole check for one text. opts.prog = a KR.progress list; opts.keywords = the report's keywords or null.
+  async function check(text, opts) {
+    const o = opts || {};
+    const prog = o.prog || KR.progress(document.createElement('div'));
+    let s = prog.step(C.dict ? 'US English dictionary ready' : 'Loading the US English dictionary (first check only)...');
+    const d = await loadDict();
+    s.done('US English dictionary ready');
+    s = prog.step('Checking spelling, repeated sentences and spacing...');
+    await KR.sleep(30);
+    const res = analyse(text, d, o.keywords || null);
+    const c = res.counts;
+    s.done('Checked ' + res.words.toLocaleString('en-US') + ' words: ' + (res.kws ? c.keywords + ' keyword, ' : '') + c.spelling + ' spelling, ' + c.repeated + ' repeated, ' + c.spacing + ' spacing');
+
+    const todo = toVerify(res.companies);
+    if (todo.length) {
+      s = prog.step('Looking up ' + todo.length + ' company name' + (todo.length === 1 ? '' : 's') + ' on Wikipedia...');
+      let done = 0;
+      const st = s;
+      await KR.runLimited(todo.map((co) => async () => {
+        await verifyOne(co);
+        done++;
+        st.set('Looking up company names on Wikipedia... ' + done + '/' + todo.length);
+      }), 4);
+      finalise(res);
+      const n = (status) => todo.filter((co) => co.status === status).length;
+      const failed = n('Not checked');
+      if (failed === todo.length) s.fail('Company names were not looked up: Wikipedia could not be reached.');
+      else s.done('Company names: ' + n('Verified') + ' found, ' + n('Check spelling') + ' to check, ' + n('Not found') + ' not on Wikipedia' + (failed ? ', ' + failed + ' not looked up' : ''));
+    }
+
+    const need = res.issues.filter((it) => it.type === 'spelling' && it.word.length <= 14).slice(0, 30);
+    if (need.length) {
+      s = prog.step('Looking up suggested spellings...');
+      for (let i = 0; i < need.length; i++) {
+        try { need[i].suggestions = d.suggest(need[i].word, 3) || []; } catch (e) { need[i].suggestions = []; }
+        s.set('Looking up suggested spellings... ' + (i + 1) + '/' + need.length);
+        await KR.sleep(0);
+      }
+      s.done('Suggested spellings added');
+    }
+    res.issues.forEach(setFix);
+    return res;
+  }
+
+  // The same text checked again after "Ignore word". Company lookups and suggestions already made are kept.
+  function recheck(old) {
+    const oldSug = new Map(old.issues.filter((it) => it.type === 'spelling').map((it) => [it.word.toLowerCase(), it.suggestions]));
+    const oldCo = new Map((old.companies || []).map((co) => [co.key, co]));
+    const res = analyse(old.text, C.dict, old.kws);
+    res.companies.forEach((co) => {
+      const o = oldCo.get(co.key);
+      if (o) { co.status = o.status; co.match = o.match; co.note = o.note; }
+    });
+    finalise(res);
+    res.issues.forEach((it) => {
+      if (it.type === 'spelling') it.suggestions = oldSug.get(it.word.toLowerCase()) || [];
+      setFix(it);
+    });
+    return res;
   }
 
   // ---------- rendering ----------
@@ -501,7 +615,8 @@
   function swatch(type, label) { return '<span style="' + STYLE[type] + ';padding:0 6px">' + label + '</span>'; }
 
   function issueHtml(it, ci) {
-    return '<div class="issue" data-ci="' + ci + '" style="cursor:pointer" title="Click to see it in the text"><span class="sev ' + esc(it.severity) + '">' + esc(it.severity) + '</span>' +
+    const jump = it.marks && it.marks.length;
+    return '<div class="issue" data-ci="' + ci + '"' + (jump ? ' style="cursor:pointer" title="Click to see it in the text"' : '') + '><span class="sev ' + esc(it.severity) + '">' + esc(it.severity) + '</span>' +
       '<span class="sec">' + esc(it.section) + '</span>' +
       (it.type === 'spelling' ? '<button type="button" class="btn tiny ghost" style="float:right" data-ctign="' + esc(it.word) + '" title="Stop flagging this word in this browser">Ignore word</button>' : '') +
       '<div>' + esc(it.problem) + '</div>' +
@@ -511,10 +626,28 @@
 
   function listHtml(res, type, emptyMsg) {
     const list = res.issues.map((it, ci) => ({ it, ci })).filter((x) => x.it.type === type);
-    if (!list.length) return '<p class="ok-msg">' + esc(emptyMsg) + '</p>';
+    if (!list.length) return emptyMsg ? '<p class="ok-msg">' + esc(emptyMsg) + '</p>' : '';
     const shown = list.slice(0, MAX_LISTED);
     return shown.map((x) => issueHtml(x.it, x.ci)).join('') +
       (list.length > shown.length ? '<p class="hint">' + (list.length - shown.length) + ' more are highlighted in the text but not listed here.</p>' : '');
+  }
+
+  function sourceLine(k) {
+    if (!k) return '';
+    if (k.source === 'research') return 'Keywords of the approved report "' + k.name + '" in the Research List.';
+    if (k.source === 'mangools') return '"' + k.primary + '" is a new keyword (not in the Research List). The secondary keywords below are suggested from Mangools search data: the ones people search most are marked "Must use".';
+    return '"' + k.primary + '" is a new keyword (not in the Research List). Mangools could not be asked' + (k.note ? ' (' + k.note + ')' : '') + ', so the standard report searches are suggested.';
+  }
+
+  function keywordsHtml(res) {
+    const rows = res.kwRows || [];
+    const hasVol = rows.some((r) => r.sv !== null && r.sv !== undefined);
+    return '<p class="hint">' + esc(sourceLine(res.kws)) + '</p>' +
+      listHtml(res, 'keyword', 'The primary keyword and every must-use keyword are used.') +
+      '<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Keyword</th><th>Type</th>' + (hasVol ? '<th>Searches a month</th>' : '') + '<th>Times used</th></tr></thead><tbody>' +
+      rows.map((r) => '<tr><td><b>' + esc(r.kw) + '</b></td><td>' + esc(r.type) + '</td>' + (hasVol ? '<td>' + KR.fmtNum(r.sv) + '</td>' : '') +
+        '<td>' + (r.count ? r.count : '<span class="tag bad">' + (r.type === 'Secondary' ? 'Not used' : 'Missing') + '</span>') + '</td></tr>').join('') +
+      '</tbody></table></div>';
   }
 
   function companyStatus(c) {
@@ -538,22 +671,23 @@
   function card(title, body) { return '<div class="card"><h2>' + esc(title) + '</h2>' + body + '</div>'; }
   function cell(n, label, bad) { return '<div class="cell"><div class="num' + (bad ? ' bad' : n === 0 ? ' good' : '') + '">' + n + '</div><div class="lbl">' + esc(label) + '</div></div>'; }
 
-  function render() {
-    const res = C.last;
-    const box = $('#ctResults');
-    if (!res) { box.innerHTML = ''; return; }
+  function totalOf(c) { return c.keywords + c.spelling + c.names + c.repeated + c.spacing; }
+
+  // All the result cards for one check. prefix keeps the ids of the three tabs apart ("ct", "rdx", "dmx").
+  function resultsHtml(res, prefix) {
     const c = res.counts;
-    const total = c.spelling + c.names + c.repeated + c.spacing;
+    const total = totalOf(c);
     const text = res.lines.map((line, li) => (line.trim() ? '<p style="white-space:pre-wrap;margin:0 0 10px">' + lineHtml(line, res.marks[li]) + '</p>' : '')).join('');
-    box.innerHTML =
-      card('Result: ' + (total ? total + ' issue' + (total === 1 ? '' : 's') + ' found' : 'no issues found'),
-        '<div class="summary">' + cell(res.words.toLocaleString('en-US'), 'Words') + cell(c.spelling, 'Spelling', c.spelling > 0) +
-        cell(c.names, 'Company names', c.names > 0) + cell(c.repeated, 'Repeated sentences or words', c.repeated > 0) + cell(c.spacing, 'Spacing', c.spacing > 0) + '</div>' +
+    return card('Content check (no AI): ' + (total ? total + ' issue' + (total === 1 ? '' : 's') + ' found' : 'no issues found'),
+        '<div class="summary">' + cell(res.words.toLocaleString('en-US'), 'Words') + (res.kws ? cell(c.keywords, 'Keywords missing', c.keywords > 0) : '') +
+        cell(c.spelling, 'Spelling', c.spelling > 0) + cell(c.names, 'Company names', c.names > 0) +
+        cell(c.repeated, 'Repeated sentences or words', c.repeated > 0) + cell(c.spacing, 'Spacing', c.spacing > 0) + '</div>' +
         '<p class="hint">Checked with a US English dictionary, plain rules and a Wikipedia lookup of the company names. No AI was used.</p>') +
+      (res.kws ? card('Keywords', keywordsHtml(res)) : '') +
       card('Content with the errors highlighted',
         '<p class="hint">' + swatch('spelling', 'Spelling') + ' ' + swatch('name', 'Company name') + ' ' + swatch('repeat', 'Repeated') + ' ' + swatch('spacing', 'Spacing') +
         ' &nbsp;Hover over a highlight to read the problem, or click an issue below to jump to it.</p>' +
-        '<div id="ctHighlight" class="kr-preview" style="max-height:640px">' + text + '</div>') +
+        '<div id="' + prefix + 'Highlight" class="kr-preview" style="max-height:640px">' + text + '</div>') +
       card('Spelling (US English)', listHtml(res, 'spelling', 'No spelling errors found.') +
         '<p class="hint">Names are not spell-checked as ordinary words: company names, words in capitals, capitalised words in the middle of a sentence, and headings or lists in title case. "Ignore word" is remembered in this browser only.</p>') +
       card('Company names', (c.names ? listHtml(res, 'name', '') : '<p class="ok-msg">No company name problems found.</p>') + companiesHtml(res)) +
@@ -561,8 +695,8 @@
       card('Spacing', listHtml(res, 'spacing', 'No spacing problems found.'));
   }
 
-  function jumpTo(ci) {
-    const box = $('#ctHighlight');
+  function jumpTo(prefix, ci) {
+    const box = document.getElementById(prefix + 'Highlight');
     const el = box ? box.querySelector('[data-ci~="' + ci + '"]') : null;
     if (!el) return;
     box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
@@ -571,11 +705,37 @@
     setTimeout(() => { el.style.outline = ''; }, 1500);
   }
 
+  // A place on the page that shows one check and handles its clicks ("Ignore word", jump to the problem).
+  function makeView(box, prefix) {
+    const V = { last: null, savedSig: '' };
+    V.show = (res) => {
+      V.last = res || null;
+      box.innerHTML = res ? resultsHtml(res, prefix) : '';
+    };
+    box.addEventListener('click', (e) => {
+      const ig = e.target.closest('[data-ctign]');
+      if (ig) {
+        if (!V.last || !C.dict) return;
+        const word = ig.getAttribute('data-ctign');
+        addIgnored(word);
+        V.show(recheck(V.last));
+        KR.toast('"' + word + '" will no longer be flagged in this browser.', 'ok');
+        return;
+      }
+      if (e.target.closest('a,button,#' + prefix + 'Highlight')) return;
+      const iss = e.target.closest('.issue[data-ci]');
+      if (iss) jumpTo(prefix, iss.getAttribute('data-ci'));
+    });
+    return V;
+  }
+
   // ---------- the log ----------
   function logLines(res) {
     const list = res.issues;
     let out = list.slice(0, MAX_LISTED).map((x, i) => (i + 1) + '. [' + x.severity + '] ' + x.section + ': ' + x.problem + (x.fix ? ' -> ' + x.fix : '') + (x.quote ? ' | "' + x.quote + '"' : '')).join('\n') +
       (list.length > MAX_LISTED ? '\n(' + (list.length - MAX_LISTED) + ' more findings were not listed.)' : '');
+    if (res.kws) out += '\nKeywords checked (' + (res.kws.source === 'research' ? 'Research List' : res.kws.source === 'mangools' ? 'new keyword, suggested from Mangools' : 'new keyword, standard report searches') + '): ' +
+      (res.kwRows || []).map((r) => r.kw + ' [' + r.type + '] x' + r.count).join('; ') + '.';
     const by = (status) => (res.companies || []).filter((c) => c.status === status).map((c) => c.name);
     const found = by('Verified');
     const missing = by('Not found');
@@ -592,14 +752,14 @@
     return s.length + ':' + (h >>> 0).toString(36);
   }
 
-  async function save(res, prog) {
-    const name = $('#ctName').value.trim();
-    const sig = sigOf(name + '\u0001' + C.text);
-    if (sig === C.savedSig) { prog.info('This exact text is already in the log, so a second entry was not added.'); return; }
+  // Logs one check. view remembers the last text it logged, so the same text is not logged twice in a row.
+  async function save(name, res, prog, view) {
+    const sig = sigOf(String(name || '') + '\u0001' + res.text);
+    if (view && sig === view.savedSig) { prog.info('This exact text is already in the log, so a second entry was not added.'); return; }
     const sv = prog.step('Saving the check to the log...');
     try {
-      const r = await KR.api('content', 'save', { name, words: res.words, counts: res.counts, findings: logLines(res) });
-      C.savedSig = sig;
+      const r = await KR.api('content', 'save', { name: String(name || ''), words: res.words, counts: res.counts, findings: logLines(res) });
+      if (view) view.savedSig = sig;
       sv.done('Logged in the "Content" sheet: ' + r.by + ', ' + r.at);
       loadLog();
     } catch (e) {
@@ -624,6 +784,7 @@
 
   function renderLog() {
     const box = $('#ctLog');
+    if (!box) return;
     if (!C.log.length) { box.innerHTML = '<p class="hint">No content checks have been logged yet.</p>'; return; }
     box.innerHTML = '<div class="tbl-wrap"><table class="tbl"><thead><tr><th>When</th><th>Content</th><th>Checked by</th><th>Findings</th><th></th></tr></thead><tbody>' +
       C.log.map((x, i) => '<tr><td class="small nowrap">' + esc(x.at) + '</td><td><b>' + esc(x.name || '(no name)') + '</b></td><td class="small">' + esc(x.by || 'unknown') + '</td>' +
@@ -662,7 +823,9 @@
     }
   }
 
-  // ---------- run ----------
+  // ---------- the Content tab ----------
+  let ctView = null;
+
   async function run() {
     const btn = $('#ctRun');
     const prog = KR.progress('#ctProgress');
@@ -670,50 +833,22 @@
     if (text.trim().length < 20) { KR.toast('Paste the content first.', 'err'); return; }
     KR.busy(btn, true, 'Checking...');
     try {
-      let s = prog.step(C.dict ? 'US English dictionary ready' : 'Loading the US English dictionary (first check only)...');
-      const d = await loadDict();
-      s.done('US English dictionary ready');
-      s = prog.step('Checking spelling, repeated sentences and spacing...');
-      await KR.sleep(30);
-      const res = analyse(text, d);
-      let c = res.counts;
-      s.done('Checked ' + res.words.toLocaleString('en-US') + ' words: ' + c.spelling + ' spelling, ' + c.repeated + ' repeated, ' + c.spacing + ' spacing');
-
-      const todo = toVerify(res.companies);
-      if (todo.length) {
-        s = prog.step('Looking up ' + todo.length + ' company name' + (todo.length === 1 ? '' : 's') + ' on Wikipedia...');
-        let done = 0;
-        await KR.runLimited(todo.map((co) => async () => {
-          await verifyOne(co);
-          done++;
-          s.set('Looking up company names on Wikipedia... ' + done + '/' + todo.length);
-        }), 4);
-        finalise(res);
-        c = res.counts;
-        const n = (status) => todo.filter((co) => co.status === status).length;
-        const failed = n('Not checked');
-        const msg = 'Company names: ' + n('Verified') + ' found, ' + n('Check spelling') + ' to check, ' + n('Not found') + ' not on Wikipedia' + (failed ? ', ' + failed + ' not looked up' : '');
-        if (failed === todo.length) s.fail('Company names were not looked up: Wikipedia could not be reached.'); else s.done(msg);
+      // The report and its keywords are found from the text itself (js/autocheck.js).
+      let kws = null;
+      if (KR.autoKeywords) {
+        try { kws = await KR.autoKeywords(text, prog); } catch (e) { kws = null; }
+      }
+      if (kws) {
+        if (!$('#ctName').value.trim()) $('#ctName').value = kws.name;
+        prog.info('Report found from the content: ' + kws.name + ' · primary keyword "' + kws.primary + '" · ' + kws.must.length + ' must-use keyword' + (kws.must.length === 1 ? '' : 's') +
+          (kws.source === 'research' ? ' from the Research List' : kws.source === 'mangools' ? ' suggested from Mangools (new keyword)' : ' (standard report searches)'));
       } else {
-        prog.info('No company names were found to look up.');
+        prog.info('The report keyword could not be found from the content, so keywords were not checked. Start the text with the "<Market name> Overview" heading.');
       }
-
-      const need = res.issues.filter((it) => it.type === 'spelling' && it.word.length <= 14).slice(0, 30);
-      if (need.length) {
-        s = prog.step('Looking up suggested spellings...');
-        for (let i = 0; i < need.length; i++) {
-          try { need[i].suggestions = d.suggest(need[i].word, 3) || []; } catch (e) { need[i].suggestions = []; }
-          s.set('Looking up suggested spellings... ' + (i + 1) + '/' + need.length);
-          await KR.sleep(0);
-        }
-        s.done('Suggested spellings added');
-      }
-      res.issues.forEach(setFix);
-      C.last = res;
-      C.text = text;
-      render();
+      const res = await check(text, { prog, keywords: kws });
+      ctView.show(res);
       $('#ctResults').scrollIntoView({ behavior: 'smooth', block: 'start' });
-      await save(res, prog);
+      await save($('#ctName').value.trim(), res, prog, ctView);
     } catch (e) {
       prog.error(e.message);
       KR.toast(e.message, 'err');
@@ -722,57 +857,31 @@
     }
   }
 
-  // "Ignore word": the word is remembered in this browser and the results are redrawn (the log is not changed).
-  // The company lookups already done are kept, so Wikipedia is not asked again.
-  function ignoreWord(word) {
-    if (!C.last || !C.dict) return;
-    addIgnored(word);
-    const oldSug = new Map(C.last.issues.filter((it) => it.type === 'spelling').map((it) => [it.word.toLowerCase(), it.suggestions]));
-    const oldCo = new Map((C.last.companies || []).map((co) => [co.key, co]));
-    const res = analyse(C.text, C.dict);
-    res.companies.forEach((co) => {
-      const o = oldCo.get(co.key);
-      if (o) { co.status = o.status; co.match = o.match; co.note = o.note; }
-    });
-    finalise(res);
-    res.issues.forEach((it) => {
-      if (it.type === 'spelling') it.suggestions = oldSug.get(it.word.toLowerCase()) || [];
-      setFix(it);
-    });
-    C.last = res;
-    render();
-    KR.toast('"' + word + '" will no longer be flagged in this browser.', 'ok');
-  }
-
   function updateStats() {
     const n = ($('#ctText').value.match(/[A-Za-z0-9][A-Za-z0-9'&.-]*/g) || []).length;
     $('#ctStats').textContent = n ? n.toLocaleString('en-US') + ' words' : '';
   }
 
+  KR.contentCheck = { check, makeView, save, loadLog };
+
   KR.initContent = () => {
     const tab = $('#tab-content');
     if (!tab || $('#ctText')) return;
     tab.innerHTML = '<div class="card"><h2>Content check</h2>' +
-      '<p class="lead">Paste the content and click <b>Check content</b>. The text is checked for US English spelling, company names (looked up on Wikipedia), sentences that appear twice, and spacing problems. No AI is used. Every problem is highlighted in the text, and each check is logged with your email, the time and the findings.</p>' +
-      '<label>Report or content name <span class="hint">(shown in the log)</span><input id="ctName" type="text" placeholder="Genetic Engineering Market"></label>' +
+      '<p class="lead">Paste the content and click <b>Check content</b>. The report and its keywords are found from the text itself: an approved report gets its keywords from the Research List, and a new keyword gets secondary keywords suggested from Mangools. The text is then checked for the keywords, US English spelling, company names (looked up on Wikipedia), sentences that appear twice, and spacing problems. No AI is used. Every problem is highlighted, and each check is logged with your email, the time and the findings.</p>' +
+      '<label>Report or content name <span class="hint">(filled in from the content if left empty; shown in the log)</span><input id="ctName" type="text" placeholder="Genetic Engineering Market"></label>' +
       '<div class="paste-head"><span>Content</span><span class="paste-stats" id="ctStats"></span><button id="ctClear" class="btn tiny ghost" type="button">Clear</button></div>' +
       '<textarea id="ctText" rows="16" spellcheck="false" placeholder="Paste the content here."></textarea>' +
       '<div class="row"><button id="ctRun" class="btn primary" type="button">Check content</button><span class="hint">Runs in your browser. The dictionary loads on the first check.</span></div>' +
       '<div id="ctProgress" class="progress"></div></div>' +
       '<div id="ctResults"></div>' +
-      '<div class="card"><h2>Content check log</h2><p class="lead">Every content check: who ran it, when, and what was found.</p>' +
+      '<div class="card"><h2>Content check log</h2><p class="lead">Every content check, including the ones run from the RD and DM tabs: who ran it, when, and what was found.</p>' +
       '<div class="row"><button id="ctLogRefresh" class="btn" type="button">Refresh</button></div><div id="ctLog"></div><div id="ctLogDetail"></div></div>';
+    ctView = makeView($('#ctResults'), 'ct');
     $('#ctRun').addEventListener('click', run);
-    $('#ctClear').addEventListener('click', () => { $('#ctText').value = ''; updateStats(); });
+    $('#ctClear').addEventListener('click', () => { $('#ctText').value = ''; $('#ctName').value = ''; updateStats(); });
     $('#ctText').addEventListener('input', updateStats);
     $('#ctLogRefresh').addEventListener('click', loadLog);
-    $('#ctResults').addEventListener('click', (e) => {
-      const ig = e.target.closest('[data-ctign]');
-      if (ig) { ignoreWord(ig.getAttribute('data-ctign')); return; }
-      if (e.target.closest('a,button,#ctHighlight')) return;
-      const iss = e.target.closest('.issue[data-ci]');
-      if (iss) jumpTo(iss.getAttribute('data-ci'));
-    });
     $('#ctLog').addEventListener('click', (e) => {
       const b = e.target.closest('[data-ctview]');
       if (b) viewLog(Number(b.getAttribute('data-ctview')), b);
