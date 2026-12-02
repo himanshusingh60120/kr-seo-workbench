@@ -9,14 +9,18 @@
      misspelling?) and then Wikipedia (is the exact word used in many articles?). A word that passes is accepted
      as a real term, remembered in this browser, and not flagged. A British spelling ("colour") is always flagged,
      with the US spelling as the fix.
-   - Company names: the names in the key players list (and names ending in Inc., Ltd, Corporation ...) are never
-     spell-checked as ordinary words. Each key player is looked up in Wikipedia's free search: found with the same
-     spelling, found with a different spelling (flagged), or not on Wikipedia (shown, not counted as an error).
-     A company written differently in the text and in the key players list is flagged too.
+   - Company names: the names in the key players list and the names in the text that end in Inc., Ltd,
+     Corporation ... are never spell-checked as ordinary words. Each one is looked up in three free sources:
+     Wikipedia, Wikidata (Wikipedia's database, which lists more companies and their other names) and the GLEIF
+     register (the worldwide register of legal company names). A name is "Found" when at least one source has it
+     with the same spelling, and the result says how many sources confirmed it. A name is flagged only when no
+     source has it and Wikipedia or Wikidata has a name one or two letters away. A company in none of the three
+     is shown as "Not found", which is not counted as an error. A company written differently in the text and in
+     the key players list is flagged too.
    - Repeated sentences (the same sentence pasted or written twice) and repeated words ("the the").
    - Spacing: double spaces, a space before punctuation, a missing space after punctuation, spaces inside brackets.
-   Wikipedia and Wiktionary are asked from the browser; if the browser cannot reach them (a network or browser
-   block), the server asks instead (api/content.js "wiki"), and the real reason is shown if both fail.
+   The lookups are made from the browser; if the browser cannot reach a source (a network or browser block), the
+   server asks instead (api/content.js "wiki"), and the real reason is shown if both fail.
    Every problem is highlighted in the text. Each check is logged to the "Content" sheet tab with who ran it, when,
    and the findings; the log is listed at the bottom of the Content tab.
    To avoid false alarms, names are left alone: words in capitals (CAGR), words with a capital inside (iPhone),
@@ -35,7 +39,15 @@
   const MAX_COMPANIES = 40;
   // A word that the exact-word search finds in at least this many Wikipedia articles is a real term, not a typo.
   const MIN_ARTICLES = 30;
-  const C = { dict: null, loading: null, log: [], viaServer: false };
+  const C = { dict: null, loading: null, log: [], viaServer: {} };
+
+  // The free lookup sources, as asked from the browser. api/content.js "wiki" has the same list for the server.
+  const SOURCES = {
+    wikipedia: 'https://en.wikipedia.org/w/api.php?format=json&origin=*&',
+    wiktionary: 'https://en.wiktionary.org/w/api.php?format=json&origin=*&',
+    wikidata: 'https://www.wikidata.org/w/api.php?format=json&origin=*&',
+    gleif: 'https://api.gleif.org/api/v1/fuzzycompletions?'
+  };
 
   const STYLE = {
     spelling: 'background:#FFE3E3;box-shadow:inset 0 -2px 0 #E5484D;border-radius:2px',
@@ -65,7 +77,8 @@
     'thermo photo neuro cardio immuno onco ultra hyper pseudo quasi macro mega meta mono poly tri omni pan para peri trans auto').split(' '));
 
   // Words that are part of a company's legal form, not of its name.
-  const LEGAL = new Set('inc incorporated ltd limited llc plc corp corporation company co ag ab se sa spa gmbh kgaa nv bv asa oyj pvt group holdings the and'.split(' '));
+  const LEGAL = new Set(('inc incorporated ltd limited llc llp lp plc corp corporation company co ag ab se sa sas srl spa gmbh mbh kgaa kg nv bv asa oyj pvt pte pty ' +
+    'aktiengesellschaft group holdings the and').split(' '));
 
   // British spellings that no simple rule turns into the US form. ("tonne" is a unit, not a British spelling.)
   const BRITISH = new Map(Object.entries({
@@ -122,16 +135,16 @@
     KR.store.set(key, JSON.stringify(Array.from(s).slice(-4000)));
   }
 
-  // ---------- Wikipedia and Wiktionary ----------
-  // Asked from the browser first. If the browser cannot reach them, the server asks instead; once that has been
-  // needed, the server is used for the rest of the page load.
-  async function wikiJson(site, query) {
+  // ---------- the lookup sources ----------
+  // One question to a source (see SOURCES). Asked from the browser first. If the browser cannot reach that source,
+  // the server asks instead; once that has been needed for a source, the server is used for it until the page reloads.
+  async function ask(site, query) {
     let first = '';
-    if (!C.viaServer) {
+    if (!C.viaServer[site]) {
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), 8000);
       try {
-        const r = await fetch('https://en.' + site + '.org/w/api.php?format=json&origin=*&' + query, { signal: ctrl.signal });
+        const r = await fetch(SOURCES[site] + query, { signal: ctrl.signal });
         if (!r.ok) throw new Error('HTTP ' + r.status);
         return await r.json();
       } catch (e) {
@@ -142,7 +155,7 @@
     }
     try {
       const r = await KR.api('content', 'wiki', { site, query });
-      C.viaServer = true;
+      C.viaServer[site] = true;
       return r.data || {};
     } catch (e) {
       throw new Error((first ? 'from this browser: ' + first + '; ' : '') + 'from the server: ' + e.message);
@@ -270,7 +283,7 @@
     for (const batch of KR.chunk(words, 20)) {
       const titles = [];
       batch.forEach((w) => { titles.push(w); if (/s$/.test(w) && w.length > 4) titles.push(w.slice(0, -1)); });
-      const j = await wikiJson('wiktionary', 'action=query&prop=categories&cllimit=max&clcategories=' + encodeURIComponent(cats) + '&titles=' + encodeURIComponent(titles.join('|')));
+      const j = await ask('wiktionary', 'action=query&prop=categories&cllimit=max&clcategories=' + encodeURIComponent(cats) + '&titles=' + encodeURIComponent(titles.join('|')));
       const pages = (j.query && j.query.pages) || {};
       const info = new Map();
       Object.keys(pages).forEach((id) => {
@@ -292,7 +305,7 @@
     const rest = words.filter((w) => !out.has(w)).slice(0, 15);
     await KR.runLimited(rest.map((w) => async () => {
       try {
-        const j = await wikiJson('wikipedia', 'action=query&list=search&srlimit=1&srinfo=totalhits&srprop=&srsearch=' + encodeURIComponent('"' + w + '"'));
+        const j = await ask('wikipedia', 'action=query&list=search&srlimit=1&srinfo=totalhits&srprop=&srsearch=' + encodeURIComponent('"' + w + '"'));
         const hits = Number(((j.query || {}).searchinfo || {}).totalhits) || 0;
         if (hits >= MIN_ARTICLES) out.set(w, { status: 'ok', how: 'used in ' + hits.toLocaleString('en-US') + ' Wikipedia articles' });
       } catch (e) { /* the word simply stays flagged */ }
@@ -355,7 +368,7 @@
       .split(' ').filter((w) => w && !LEGAL.has(w)).join(' ');
   }
 
-  // What is typed into Wikipedia's search for a company: its name without the bracketed note and the legal form.
+  // What is typed into a search for a company: its name without the bracketed note and the legal form.
   function searchName(name) {
     const words = String(name || '').replace(/\([^)]*\)/g, ' ').replace(/,/g, ' ').trim().split(/\s+/)
       .filter((w) => w && w !== '&' && !LEGAL.has(w.toLowerCase().replace(/\./g, '')));
@@ -389,14 +402,14 @@
   const NAME_RE = /(?:[A-Z][A-Za-z0-9&'-]*\s+){1,4}(?:Inc|Incorporated|Ltd|Limited|LLC|PLC|Corp|Corporation|Company|GmbH)\b\.?/g;
 
   // The company names in the text: every line of the key players list, and names in the running text that end
-  // in a legal form. Returns [{ name, key, list, occ: [{ line, s, e }], status, match, note }].
+  // in a legal form. Returns [{ name, key, list, occ: [{ line, s, e }], status, match, note, sources, similar }].
   function findCompanies(lines) {
     const map = new Map();
     const add = (name, li, s, e, list) => {
       const key = coreKey(name);
       if (key.length < 2) return;
       let c = map.get(key);
-      if (!c) { c = { name, key, list: false, occ: [], status: '', match: '', note: '' }; map.set(key, c); }
+      if (!c) { c = { name, key, list: false, occ: [], status: '', match: '', note: '', nearSrc: '', sources: [], similar: '' }; map.set(key, c); }
       if (list && !c.list) { c.list = true; c.name = name; }
       c.occ.push({ line: li, s, e });
     };
@@ -423,41 +436,64 @@
     return Array.from(map.values());
   }
 
-  // Looks one company up. "Verified" = Wikipedia has a page with this spelling. "Check spelling" = it has a page
-  // one or two letters away. "Not found" = no page, which is normal for smaller companies.
+  // Looks one company up in the three sources at the same time.
+  // "Verified" = at least one source has the name with this spelling (c.sources lists every source that has it).
+  // "Check spelling" = no source has it, and Wikipedia or Wikidata has a name one or two letters away.
+  // "Not found" = in none of the sources, which is normal for small private companies.
+  // "Not checked" = none of the sources could be asked.
+  // The GLEIF register holds millions of small companies with look-alike names, so a near match there is only
+  // shown as a note ("similar registered name") and never flagged.
   async function verifyOne(c) {
-    let titles = [];
-    let suggestion = '';
-    try {
-      const j = await wikiJson('wikipedia', 'action=query&list=search&srlimit=5&srinfo=suggestion&srprop=&srsearch=' + encodeURIComponent(searchName(c.name)));
-      const qy = j.query || {};
-      titles = (qy.search || []).map((x) => String(x.title || ''));
-      suggestion = String((qy.searchinfo || {}).suggestion || '');
-    } catch (e) {
-      c.status = 'Not checked';
-      c.note = 'Wikipedia could not be asked (' + e.message + ').';
-      return;
-    }
-    const cands = titles.map((t) => ({ t, k: coreKey(t) })).filter((x) => x.k);
-    const exact = cands.find((x) => x.k === c.key) || cands.find((x) => x.k.indexOf(c.key + ' ') === 0);
-    if (exact) { c.status = 'Verified'; c.match = exact.t; return; }
-    let near = cands.find((x) => close(x.k, c.key));
-    if (!near && suggestion && close(coreKey(suggestion), c.key)) near = { t: suggestion };
-    if (near) { c.status = 'Check spelling'; c.match = near.t; return; }
+    const q = encodeURIComponent(searchName(c.name));
+    const full = encodeURIComponent(c.name.replace(/\([^)]*\)/g, ' ').replace(/\s+/g, ' ').trim());
+    const found = [];
+    const errors = [];
+    let near = null;
+    let similar = '';
+    const pick = (src, names, canFlag) => {
+      const cands = names.filter(Boolean).map((t) => ({ t: String(t), k: coreKey(t) })).filter((x) => x.k);
+      const hit = cands.find((x) => x.k === c.key) || cands.find((x) => x.k.indexOf(c.key + ' ') === 0);
+      if (hit) { found.push({ src, name: hit.t }); return; }
+      const n = cands.find((x) => close(x.k, c.key));
+      if (!n) return;
+      if (canFlag) { if (!near) near = { src, name: n.t }; } else if (!similar) similar = n.t;
+    };
+    await Promise.all([
+      ask('wikipedia', 'action=query&list=search&srlimit=5&srinfo=suggestion&srprop=&srsearch=' + q).then((j) => {
+        const qy = j.query || {};
+        pick('Wikipedia', (qy.search || []).map((x) => x.title), true);
+        const sug = String((qy.searchinfo || {}).suggestion || '');
+        if (!near && sug && close(coreKey(sug), c.key)) near = { src: 'Wikipedia', name: sug };
+      }).catch((e) => errors.push('Wikipedia: ' + e.message)),
+      ask('wikidata', 'action=wbsearchentities&language=en&uselang=en&type=item&limit=5&search=' + q).then((j) => {
+        const names = [];
+        (j.search || []).forEach((x) => { names.push(x.label, (x.match || {}).text); (x.aliases || []).forEach((a) => names.push(a)); });
+        pick('Wikidata', names, true);
+      }).catch((e) => errors.push('Wikidata: ' + e.message)),
+      ask('gleif', 'field=entity.legalName&q=' + full).then((j) => {
+        pick('GLEIF register', (j.data || []).map((x) => (x.attributes || {}).value), false);
+      }).catch((e) => errors.push('GLEIF register: ' + e.message))
+    ]);
+    c.sources = found;
+    c.similar = similar;
+    c.nearSrc = '';
+    c.note = errors.length && errors.length < 3 ? 'Could not ask: ' + errors.map((e) => e.split(':')[0]).join(', ') + '.' : '';
+    if (found.length) { c.status = 'Verified'; c.match = found[0].name; return; }
+    if (near) { c.status = 'Check spelling'; c.match = near.name; c.nearSrc = near.src; return; }
+    if (errors.length === 3) { c.status = 'Not checked'; c.note = 'The lookups could not be made (' + errors[0] + ').'; return; }
     c.status = 'Not found';
   }
 
-  // The companies that get looked up: the key players list, or, without one, the names found in the text.
+  // The companies that get looked up: the key players first, then the names found in the text.
   function toVerify(companies) {
-    const listed = companies.filter((c) => c.list);
-    return (listed.length ? listed : companies).slice(0, MAX_COMPANIES);
+    return companies.filter((c) => c.list).concat(companies.filter((c) => !c.list)).slice(0, MAX_COMPANIES);
   }
 
-  // Findings from the lookup: only a different spelling on Wikipedia is a finding.
+  // Findings from the lookup: only a different spelling in Wikipedia or Wikidata is a finding.
   function lookupIssues(companies) {
     return companies.filter((c) => c.status === 'Check spelling').map((c) => ({
       type: 'name', section: 'Company name', severity: 'check', marks: c.occ, quote: c.name,
-      problem: '"' + c.name + '" was not found on Wikipedia with this spelling, but "' + c.match + '" was.',
+      problem: '"' + c.name + '" was not found with this spelling in Wikipedia, Wikidata or the GLEIF register, but ' + (c.nearSrc || 'Wikipedia') + ' has "' + c.match + '".',
       fix: 'Check the spelling against the company\'s own website.'
     }));
   }
@@ -671,19 +707,20 @@
 
     const todo = toVerify(res.companies);
     if (todo.length) {
-      s = prog.step('Looking up ' + todo.length + ' company name' + (todo.length === 1 ? '' : 's') + ' on Wikipedia...');
+      s = prog.step('Looking up ' + todo.length + ' company name' + (todo.length === 1 ? '' : 's') + ' in Wikipedia, Wikidata and the GLEIF register...');
       let done = 0;
       const st = s;
       await KR.runLimited(todo.map((co) => async () => {
         await verifyOne(co);
         done++;
-        st.set('Looking up company names on Wikipedia... ' + done + '/' + todo.length);
+        st.set('Looking up company names in Wikipedia, Wikidata and the GLEIF register... ' + done + '/' + todo.length);
       }), 3);
       finalise(res);
       const n = (status) => todo.filter((co) => co.status === status).length;
       const failed = n('Not checked');
-      if (failed === todo.length) s.fail('Company names were not looked up. ' + (todo[0].note || 'Wikipedia could not be asked.'));
-      else s.done('Company names: ' + n('Verified') + ' found, ' + n('Check spelling') + ' to check, ' + n('Not found') + ' not on Wikipedia' + (failed ? ', ' + failed + ' not looked up' : '') + (C.viaServer ? ' (asked through the server)' : ''));
+      const twice = todo.filter((co) => co.sources.length >= 2).length;
+      if (failed === todo.length) s.fail('Company names were not looked up. ' + (todo[0].note || 'The sources could not be asked.'));
+      else s.done('Company names: ' + n('Verified') + ' found (' + twice + ' confirmed by two or more sources), ' + n('Check spelling') + ' to check, ' + n('Not found') + ' not found' + (failed ? ', ' + failed + ' not looked up' : ''));
     }
 
     const need = res.issues.filter((it) => it.type === 'spelling' && !it.us && it.word.length <= 14).slice(0, 30);
@@ -708,7 +745,7 @@
     res.terms = old.terms || [];
     res.companies.forEach((co) => {
       const o = oldCo.get(co.key);
-      if (o) { co.status = o.status; co.match = o.match; co.note = o.note; }
+      if (o) { co.status = o.status; co.match = o.match; co.note = o.note; co.nearSrc = o.nearSrc; co.sources = o.sources || []; co.similar = o.similar || ''; }
     });
     finalise(res);
     res.issues.forEach((it) => {
@@ -783,21 +820,29 @@
   }
 
   function companyStatus(c) {
-    if (c.status === 'Verified') return '<span class="tag ok">Found</span> <span class="small">Wikipedia: ' + esc(c.match) + '</span>';
-    if (c.status === 'Check spelling') return '<span class="tag bad">Check spelling</span> <span class="small">Wikipedia has: ' + esc(c.match) + '</span>';
-    if (c.status === 'Not found') return '<span class="tag">Not on Wikipedia</span> <span class="small muted">not an error; check the company\'s website if unsure</span>';
+    const extra = c.note ? ' <span class="small muted">' + esc(c.note) + '</span>' : '';
+    if (c.status === 'Verified') {
+      const n = c.sources.length;
+      return '<span class="tag ok">Found</span> <span class="small">confirmed by ' + n + ' source' + (n === 1 ? '' : 's') + ': ' +
+        c.sources.map((x) => esc(x.src) + ' (' + esc(x.name) + ')').join('; ') + '</span>' + extra;
+    }
+    if (c.status === 'Check spelling') return '<span class="tag bad">Check spelling</span> <span class="small">' + esc(c.nearSrc || 'Wikipedia') + ' has: ' + esc(c.match) + '</span>' + extra;
+    if (c.status === 'Not found') return '<span class="tag">Not found</span> <span class="small muted">not in Wikipedia, Wikidata or the GLEIF register; not an error, check the company\'s website if unsure.' +
+      (c.similar ? ' A similar registered name: ' + esc(c.similar) + '.' : '') + '</span>' + extra;
     if (c.status === 'Not checked') return '<span class="tag">Not checked</span> <span class="small muted">' + esc(c.note) + '</span>';
-    return '<span class="small muted">In the text only (not looked up)</span>';
+    return '<span class="small muted">Not looked up (only the first ' + MAX_COMPANIES + ' names are)</span>';
   }
 
   function companiesHtml(res) {
     const list = res.companies || [];
     if (!list.length) return '<p class="hint">No key players list and no company names ending in Inc., Ltd, Corporation or similar were found in the text.</p>';
     const rows = list.slice().sort((a, b) => (b.list ? 1 : 0) - (a.list ? 1 : 0));
-    return '<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Company</th><th>Where</th><th>Wikipedia lookup</th></tr></thead><tbody>' +
+    return '<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Company</th><th>Where</th><th>Lookup (Wikipedia, Wikidata, GLEIF register)</th></tr></thead><tbody>' +
       rows.map((c) => '<tr><td><b>' + esc(c.name) + '</b></td><td class="small">' + (c.list ? 'Key players list' : 'In the text') + (c.occ.length > 1 ? ' · ' + c.occ.length + ' times' : '') + '</td>' +
         '<td>' + companyStatus(c) + '</td></tr>').join('') + '</tbody></table></div>' +
-      '<p class="hint">"Found" means Wikipedia has a page for the company with this spelling. It does not check the legal form (Inc., Ltd, GmbH). Smaller companies are often not on Wikipedia, so "Not on Wikipedia" is not counted as an error.</p>';
+      '<p class="hint">Each name is looked up in three free sources: Wikipedia, Wikidata (Wikipedia\'s database, which also knows other names of a company) and the GLEIF register of legal company names. ' +
+      '"Found" means at least one of them has the company with this spelling; the name each source uses is shown in brackets. The legal form (Inc., Ltd, GmbH) is not compared. ' +
+      'Small private companies are often in none of the three, so "Not found" is not counted as an error.</p>';
   }
 
   function card(title, body) { return '<div class="card"><h2>' + esc(title) + '</h2>' + body + '</div>'; }
@@ -814,7 +859,7 @@
         '<div class="summary">' + cell(res.words.toLocaleString('en-US'), 'Words') + (res.kws ? cell(c.keywords, 'Keywords missing', c.keywords > 0) : '') +
         cell(c.spelling, 'Spelling', c.spelling > 0) + cell(c.names, 'Company names', c.names > 0) +
         cell(c.repeated, 'Repeated sentences or words', c.repeated > 0) + cell(c.spacing, 'Spacing', c.spacing > 0) + '</div>' +
-        '<p class="hint">Checked with a US English dictionary, plain rules, and Wiktionary and Wikipedia lookups for unknown words and company names. No AI was used.</p>') +
+        '<p class="hint">Checked with a US English dictionary, plain rules, and free lookups (Wiktionary and Wikipedia for unknown words; Wikipedia, Wikidata and the GLEIF register for company names). No AI was used.</p>') +
       (res.kws ? card('Keywords', keywordsHtml(res)) : '') +
       card('Content with the errors highlighted',
         '<p class="hint">' + swatch('spelling', 'Spelling') + ' ' + swatch('name', 'Company name') + ' ' + swatch('repeat', 'Repeated') + ' ' + swatch('spacing', 'Spacing') +
@@ -869,13 +914,13 @@
     if (res.kws) out += '\nKeywords checked (' + (res.kws.source === 'research' ? 'Research List' : res.kws.source === 'mangools' ? 'new keyword, suggested from Mangools' : 'new keyword, standard report searches') + '): ' +
       (res.kwRows || []).map((r) => r.kw + ' [' + r.type + '] x' + r.count).join('; ') + '.';
     if ((res.terms || []).length) out += '\nUnknown words accepted as real terms: ' + res.terms.map((x) => x.word + ' (' + x.how + ')').join('; ') + '.';
-    const by = (status) => (res.companies || []).filter((c) => c.status === status).map((c) => c.name);
-    const found = by('Verified');
-    const missing = by('Not found');
-    const skipped = by('Not checked');
-    if (found.length) out += '\nCompany names found on Wikipedia: ' + found.join('; ') + '.';
-    if (missing.length) out += '\nCompany names not on Wikipedia (not counted as errors): ' + missing.join('; ') + '.';
-    if (skipped.length) out += '\nCompany names not looked up (Wikipedia could not be asked): ' + skipped.join('; ') + '.';
+    const by = (status) => (res.companies || []).filter((c) => c.status === status);
+    const found = by('Verified').map((c) => c.name + ' (' + c.sources.map((x) => x.src).join(', ') + ')');
+    const missing = by('Not found').map((c) => c.name);
+    const skipped = by('Not checked').map((c) => c.name);
+    if (found.length) out += '\nCompany names found: ' + found.join('; ') + '.';
+    if (missing.length) out += '\nCompany names not in Wikipedia, Wikidata or the GLEIF register (not counted as errors): ' + missing.join('; ') + '.';
+    if (skipped.length) out += '\nCompany names not looked up (the sources could not be asked): ' + skipped.join('; ') + '.';
     return out.trim();
   }
 
@@ -1001,7 +1046,7 @@
     const tab = $('#tab-content');
     if (!tab || $('#ctText')) return;
     tab.innerHTML = '<div class="card"><h2>Content check</h2>' +
-      '<p class="lead">Paste the content and click <b>Check content</b>. The report and its keywords are found from the text itself: an approved report gets its keywords from the Research List, and a new keyword gets secondary keywords suggested from Mangools. The text is then checked for the keywords, US English spelling, company names (looked up on Wikipedia), sentences that appear twice, and spacing problems. No AI is used. Every problem is highlighted, and each check is logged with your email, the time and the findings.</p>' +
+      '<p class="lead">Paste the content and click <b>Check content</b>. The report and its keywords are found from the text itself: an approved report gets its keywords from the Research List, and a new keyword gets secondary keywords suggested from Mangools. The text is then checked for the keywords, US English spelling, company names (looked up in Wikipedia, Wikidata and the GLEIF company register), sentences that appear twice, and spacing problems. No AI is used. Every problem is highlighted, and each check is logged with your email, the time and the findings.</p>' +
       '<label>Report or content name <span class="hint">(filled in from the content if left empty; shown in the log)</span><input id="ctName" type="text" placeholder="Genetic Engineering Market"></label>' +
       '<div class="paste-head"><span>Content</span><span class="paste-stats" id="ctStats"></span><button id="ctClear" class="btn tiny ghost" type="button">Clear</button></div>' +
       '<textarea id="ctText" rows="16" spellcheck="false" placeholder="Paste the content here."></textarea>' +
