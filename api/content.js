@@ -1,8 +1,9 @@
 'use strict';
 
 // Content tab: the log of content checks.
-// The check itself (US English spelling, repeated sentences, spacing) runs in the browser with a dictionary and
-// plain rules. No AI and no paid service is used, so nothing here is counted in "API Usage".
+// The check itself (US English spelling, company names, repeated sentences, spacing) runs in the browser with a
+// dictionary, plain rules and a Wikipedia lookup. No AI and no paid service is used, so nothing here is counted
+// in "API Usage".
 // - save: adds one row to the "Content" sheet tab: when, who (the signed-in email), the name given to the content,
 //   and the findings. The findings go in the "Notes" column: a summary line, then one line per finding in the
 //   same format as the other checks: N. [severity] Section: problem -> fix | "quote"
@@ -20,11 +21,12 @@ module.exports = handler({
     if (!user) throw new HttpError(419, 'Please sign in to continue.');
     const c = b.counts || {};
     const spelling = count(c.spelling);
+    const names = count(c.names);
     const repeated = count(c.repeated);
     const spacing = count(c.spacing);
-    const total = spelling + repeated + spacing;
+    const total = spelling + names + repeated + spacing;
     const head = 'Content check (no AI) · ' + count(b.words) + ' words · ' + total + ' issue(s): ' +
-      spelling + ' spelling, ' + repeated + ' repeated, ' + spacing + ' spacing';
+      spelling + ' spelling, ' + names + ' company name, ' + repeated + ' repeated, ' + spacing + ' spacing';
     const findings = String(b.findings || '').trim();
     const at = nowIST();
     await sheets.appendRows('CONTENT', [{
