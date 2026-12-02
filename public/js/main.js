@@ -26,6 +26,21 @@
     });
   }
 
+  // DM tab: the tool now chooses the internal links itself (the best 4 to 5), so the "Internal links to add" box
+  // is replaced by a note. The box stays in the page, hidden, because js/dm.js still reads it; the server ignores
+  // its value.
+  function hideLinkCount() {
+    const sel = KR.$('#dmCount');
+    const label = sel ? sel.closest('label') : null;
+    if (!label || document.getElementById('dmCountNote')) return;
+    label.style.display = 'none';
+    const note = document.createElement('p');
+    note.id = 'dmCountNote';
+    note.className = 'hint';
+    note.textContent = 'Internal links: the tool picks the best 4 to 5 for this content (fewer if the text does not offer that many good matches). Company names, laws, regulations and agreements are never used as anchor text.';
+    label.insertAdjacentElement('afterend', note);
+  }
+
   async function start() {
     try {
       dropOldSavedResults();
@@ -55,6 +70,7 @@
       KR.initKeywords();
       KR.initRd();
       KR.initDm();
+      hideLinkCount();
       KR.initLive();
       KR.initAccountBar();
       KR.initReview();
