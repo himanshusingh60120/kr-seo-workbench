@@ -474,6 +474,26 @@ Changes (no new AI calls; the Snapshot AI call is replaced by exact rules):
   and well-known short forms (EU, USD ...) are left out of the abbreviation rule; the key companies list stops at
   "Recent Developments"; accented names match their web address (Sjogren's Foundation -> sjogrens.org).
 
+### Bulletproof round after the live test (2026-12-14)
+
+Live test on the deployed tool (USD 0.24 spent): free audit of 10 sitemap pages, Live check (USD 0.058), Publish check
+(USD 0.18), RD check (USD 0.003), Content check (free). Fixed from what it showed:
+
+- Nothing silently passes: an unreadable AI reply is an error (`checks.aiList`), each check is retried once after a
+  passing failure (browser `callWithRetry`), and a check with a part that did not run is "Incomplete" (screen and sheet).
+- No AI on a page whose report description was not found (browser stops; server refuses with 422).
+- AI false alarms seen live are dropped: wording taste ("redundant"), "Ltd"/"LTD" across companies, UK/U.K. and
+  UAE/U.A.E. swaps, regional CAGR vs market CAGR in the infographic, table years 2023-2033 vs the forecast period,
+  "fastest"/"largest" in two different segmentation categories (`standards.crossCategory`, house rule 2); repeated
+  findings are listed once with a count (`checks.collapse`).
+- Facts: one fact per request with a deadline inside the 60 s limit, at most 12 new facts per run, free-check verdicts
+  from an official source reused at Publish/Live, failures shown as "Fact: not checked" (not "no official source").
+- Exact rules: one-digit report numbers (oldest pages) read from the data service, "Global ..." H1, "By Type (note)",
+  TOC chapters with a bracketed note, renamed categories and near-identical segment names as one finding, template
+  placeholders ("XYZ") named, FAQ key players matched without trailing full stops, H1 short forms in brackets ignored
+  in the meta, a link that does not answer is "to check" (only a missing domain or an HTTP error is "broken").
+- Content check: a second dictionary source (unpkg) and US dates / "per cent" like the server.
+
 ### Ideas not built yet
 
 - Weekly automatic free audit with an email or Slack summary of the lowest scores (needs Vercel Pro for crons).
