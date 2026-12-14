@@ -64,7 +64,13 @@
     html += bar(m.tavily, d.limits.tavily, 'Tavily free searches this month');
     if (lookups && lookups.limit) html += bar(lookups.limit - (lookups.remaining || 0), lookups.limit, 'Mangools keyword lookups (live from Mangools)');
     if (serps && serps.limit) html += bar(serps.limit - (serps.remaining || 0), serps.limit, 'Mangools SERP lookups (live from Mangools)');
-    if (d.limits.openaiBudget) html += bar(Math.round(m.openaiCost * 100) / 100, d.limits.openaiBudget, 'OpenAI budget this month (USD)');
+    if (d.limits.openaiBudget) {
+      html += bar(Math.round(m.openaiCost * 100) / 100, d.limits.openaiBudget, 'OpenAI budget this month (USD)');
+      // lib/budget.js: paid web searches stop at the budget; the other checks keep running.
+      if (m.openaiCost >= d.limits.openaiBudget) html += '<p class="note">The budget is used up, so paid OpenAI web searches (fact checks) are paused until next month. Every other check still runs. Raise OPENAI_MONTHLY_BUDGET in Vercel to continue now.</p>';
+    } else {
+      html += '<p class="hint">No monthly AI budget is set. Set OPENAI_MONTHLY_BUDGET in Vercel (for example 10) and paid web searches stop when this month\'s OpenAI cost reaches it.</p>';
+    }
     if (d.mangoolsError) html += '<p class="note">Mangools lookups left could not be read: ' + esc(d.mangoolsError) + '</p>';
     if (m.serper) html += '<p class="small">Serper backup searches this month: ' + fmtNum(m.serper) + '.</p>';
     html += '<h3>By person (this month)</h3>' + usageTable(d.people || [], 'Person');
