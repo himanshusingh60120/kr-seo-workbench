@@ -34,7 +34,7 @@
   const { $, esc } = KR;
 
   // The spelling dictionary (free, open source). It is fetched once per page load, on the first check.
-  const TYPO_BASE = 'https://cdn.jsdelivr.net/npm/typo-js@1.3.2/';
+  const TYPO_BASES = ['https://cdn.jsdelivr.net/npm/typo-js@1.3.2/', 'https://unpkg.com/typo-js@1.3.2/'];
   const IGNORE_KEY = 'kr_ct_ignore';
   const TERMS_KEY = 'kr_ct_terms';
   const MAX_LISTED = 150;
@@ -114,11 +114,17 @@
     if (C.dict) return Promise.resolve(C.dict);
     if (!C.loading) {
       C.loading = (async () => {
-        if (typeof window.Typo !== 'function') await loadScript(TYPO_BASE + 'typo.js');
-        const parts = await Promise.all([
-          fetchText(TYPO_BASE + 'dictionaries/en_US/en_US.aff'),
-          fetchText(TYPO_BASE + 'dictionaries/en_US/en_US.dic')
-        ]);
+        // The same files from a second public source if the first one is blocked or down.
+        let parts = null;
+        let lastError = null;
+        for (const base of TYPO_BASES) {
+          try {
+            if (typeof window.Typo !== 'function') await loadScript(base + 'typo.js');
+            parts = await Promise.all([fetchText(base + 'dictionaries/en_US/en_US.aff'), fetchText(base + 'dictionaries/en_US/en_US.dic')]);
+            break;
+          } catch (e) { lastError = e; }
+        }
+        if (!parts) throw lastError || new Error('The spelling dictionary could not be loaded.');
         if (typeof window.Typo !== 'function') throw new Error('The spelling checker did not start. Refresh the page and try again.');
         C.dict = new window.Typo('en_US', parts[0], parts[1]);
         return C.dict;
@@ -624,6 +630,18 @@
         flag(part, li, s, s + part.length, sev);
       });
     }));
+    // US English beyond single words: dates written day-month-year and "per cent" (the same rules as the server's).
+    const usage = [];
+    lines.forEach((line, li) => {
+      let m;
+      const date = /\b(\d{1,2})(?:st|nd|rd|th)?\s+(January|February|March|April|May|June|July|August|September|October|November|December),?\s+((?:19|20)\d{2})\b/g;
+      while ((m = date.exec(line))) {
+        if (inSpans(spans[li], m.index, m.index + m[0].length)) continue;
+        usage.push({ type: 'spelling', section: 'US English', word: m[0], severity: 'warning', marks: [{ line: li, s: m.index, e: m.index + m[0].length }], quote: m[0], us: m[2] + ' ' + Number(m[1]) + ', ' + m[3], problem: 'US English writes dates as month, day, year.', fix: 'Write "' + m[2] + ' ' + Number(m[1]) + ', ' + m[3] + '".' });
+      }
+      const pc = /\bper cent\b/gi;
+      while ((m = pc.exec(line))) usage.push({ type: 'spelling', section: 'US English', word: m[0], severity: 'warning', marks: [{ line: li, s: m.index, e: m.index + m[0].length }], quote: m[0], us: 'percent', problem: 'US English writes "percent" as one word.', fix: 'Write "percent" (or use the % sign).' });
+    });
     const spelling = Array.from(bad.values()).map((b) => {
       const first = b.marks[0];
       const times = b.marks.length > 1 ? ' (used ' + b.marks.length + ' times)' : '';
@@ -710,7 +728,7 @@
 
     return finalise({
       text, kws: kws || null, lines, companies, kwRows: kw.rows, terms: [],
-      base: kw.issues.concat(spelling, names, repeated, spacing),
+      base: kw.issues.concat(spelling, usage, names, repeated, spacing),
       words: (String(text || '').match(/[A-Za-z0-9][A-Za-z0-9'&.-]*/g) || []).length
     });
   }

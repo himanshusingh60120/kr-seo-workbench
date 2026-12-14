@@ -26,6 +26,24 @@
   const LIVE_ONLY = [];
   const IN_TEXT = ['data', 'facts', 'faq', 'language'];
   const SEV = { error: 0, warning: 1, check: 2 };
+  // At most this many new facts are checked per run (about 1.4 US cents each when a paid web search is needed).
+  const MAX_NEW_FACTS = 12;
+
+  // A request that failed for a passing reason (OpenAI or Google busy, a server timeout, a network blip) is tried once
+  // more after a short wait. A refusal (no access, a page that is not a report) is not retried.
+  function transient(e) {
+    const s = Number(e && e.status) || 0;
+    return s === 429 || s === 500 || s === 502 || s === 503 || s === 504 || (!s && /network|failed to fetch|timeout|took too long/i.test(String(e && e.message)));
+  }
+  async function callWithRetry(fn) {
+    try {
+      return await fn();
+    } catch (e) {
+      if (!transient(e)) throw e;
+      await KR.sleep(Math.min(20, Math.max(3, Number(e.retryAfter) || 4)) * 1000);
+      return fn();
+    }
+  }
   const LABEL_RE = /^\[(Verified|Likely accurate|Needs verification|Incorrect|Outdated)\]\s*/;
   const ERR_STYLE = 'background:#FFE3E3;box-shadow:inset 0 -2px 0 #E5484D;border-radius:2px';
   const DONE_STYLE = 'background:#E6F6EC;box-shadow:inset 0 -2px 0 #2E9E5B;border-radius:2px';
@@ -198,7 +216,8 @@
     const c = { error: 0, warning: 0, check: 0 };
     open.forEach((x) => { if (c[x.severity] !== undefined) c[x.severity]++; });
     const done = st.issues.length - open.length;
-    const status = c.error ? ['fix', 'Fix required'] : c.warning ? ['review', 'Review'] : ['pass', 'Pass'];
+    const failed = Object.keys(st.errors || {});
+    const status = c.error ? ['fix', 'Fix required'] : failed.length ? ['review', 'Incomplete'] : c.warning ? ['review', 'Review'] : ['pass', 'Pass'];
     const page = st.page;
     let html = '<div class="card"><h2>' + esc(page.h1 || 'Page check') + ' <span class="status-pill ' + status[0] + '">' + status[1] + '</span></h2>' +
       '<p class="small muted"><a href="' + esc(page.finalUrl) + '" target="_blank" rel="noopener">' + esc(page.finalUrl) + '</a> &middot; ' + (live ? 'Live check' : 'Publish check') +
@@ -206,6 +225,7 @@
       (st.saved
         ? '<p class="note">This page was already checked, so the saved check is shown and nothing was run again. Corrections that were not accepted are marked with the name of the person who checked. After the page is updated, click <b>Check again</b> to read it afresh.</p>'
         : '') +
+      (failed.length ? '<p class="err">' + failed.length + ' check' + (failed.length > 1 ? 's' : '') + ' did not run (' + failed.map((k) => (KINDS.find((p) => p[0] === k) || [k, k])[1]).join(', ') + '), so this is not a complete check and the status is not "Pass". Click <b>Check again</b>; checks that already ran are cheap to repeat.</p>' : '') +
       '<div class="row"><button type="button" class="btn' + (st.saved ? ' primary' : '') + '" data-pragain="1">Check again</button>' +
       '<span class="hint">Accepting a correction records your name and lets you copy the corrected text. The tool cannot change the website itself.</span></div>' +
       '<div class="summary">' +
@@ -263,24 +283,36 @@
     // Only verdicts that were made against official sources are reused. A "Needs verification" is checked again
     // when the sentence now carries a link (the writer may have added the official source).
     claims.forEach((cl) => {
-      if (!cl.cached || cl.cached.engine !== 'official') return;
-      if (cl.linkUrl && labelOf(cl.cached) === 'Needs verification') return;
-      got[cl.id] = Object.assign({ fromCache: true }, cl.cached);
+      const k = cl.cached;
+      if (!k) return;
+      // A fact the free check (RD stage) confirmed from an official source is reused too (the server marks the
+      // source official, lib/sources.js), so it is not paid for again at Publish and Live.
+      if (k.engine !== 'official' && k.official === true && k.verdict === 'Supported' && k.sourceUrl) {
+        got[cl.id] = Object.assign({ fromCache: true }, k, { label: 'Likely accurate', note: '[Likely accurate] Confirmed earlier by the free check from an official source. ' + String(k.note || '') });
+        return;
+      }
+      if (k.engine !== 'official') return;
+      if (cl.linkUrl && labelOf(k) === 'Needs verification') return;
+      got[cl.id] = Object.assign({ fromCache: true }, k);
     });
-    const todo = claims.filter((cl) => !got[cl.id]);
-    const reused = claims.length - todo.length;
+    // At most MAX_NEW_FACTS facts are checked per run, so one click never costs more than about USD 0.17 in searches.
+    const pending = claims.filter((cl) => !got[cl.id]);
+    const todo = pending.slice(0, MAX_NEW_FACTS);
+    if (web) pending.slice(MAX_NEW_FACTS).forEach((cl) => { got[cl.id] = { label: 'Not checked', note: 'Not checked in this run: at most ' + MAX_NEW_FACTS + ' new facts are checked per run to keep the cost down. Click "Check again" to check the rest (facts already checked are reused).' }; });
+    const reused = claims.length - pending.length;
     if (web && todo.length) {
       let n = 0;
-      await KR.runLimited(KR.chunk(todo, 2).map((batch) => async () => {
+      // One fact per request, so each fact has the whole 60-second limit of the server to itself.
+      await KR.runLimited(todo.map((cl) => async () => {
         try {
-          const r = await KR.api('pagecheck', 'verify', { claims: batch.map(slim), reportName: page.h1 });
+          const r = await callWithRetry(() => KR.api('pagecheck', 'verify', { claims: [slim(cl)], reportName: page.h1 }));
           (r.results || []).forEach((x) => { got[x.id] = x; });
         } catch (e) {
-          batch.forEach((cl) => { got[cl.id] = { label: 'Needs verification', note: 'The check failed: ' + e.message }; });
+          got[cl.id] = { label: 'Not checked', note: 'The check could not run (' + e.message + '). Click "Check again" to check it.' };
         }
-        n += batch.length;
+        n++;
         if (step) step.set('Verifying facts against official sources... ' + n + '/' + todo.length + (reused ? ' (' + reused + ' reused)' : ''));
-      }), 2);
+      }), 3);
     }
     const issues = [];
     const verified = [];
@@ -294,6 +326,8 @@
         issues.push({ severity: 'error', section: 'Fact: incorrect', quote: cl.sentence, problem: 'An official source states this differently. ' + (note || cl.claim), fix: (r.correction || 'Correct the statement to match the official source.') + src });
       } else if (label === 'Outdated') {
         issues.push({ severity: 'warning', section: 'Fact: outdated', quote: cl.sentence, problem: 'This was true but has since changed. ' + (note || cl.claim), fix: (r.correction || 'Update the statement to the current fact.') + src });
+      } else if (label === 'Not checked' || (label === 'Needs verification' && /The check failed|ran out of time|budget/i.test(note))) {
+        issues.push({ severity: 'check', section: 'Fact: not checked', quote: cl.sentence, problem: 'This fact was not checked: ' + (note || 'the check could not run') , fix: /budget/i.test(note) ? 'Raise OPENAI_MONTHLY_BUDGET in Vercel, or check it by hand on the organization\'s own website.' : 'Click "Check again" to check it, or confirm it on the organization\'s own website.' });
       } else if (label === 'Needs verification') {
         issues.push({ severity: 'check', section: 'Fact: needs verification', quote: cl.sentence, problem: 'No official source confirms: ' + cl.claim + (note ? ' (' + note + ')' : ''), fix: 'Confirm it on the organization\'s own website and link that page, or remove the claim.' });
       } else {
@@ -402,7 +436,12 @@
       throw e;
     }
     s.done('Fetched "' + (page.h1 || page.meta.title || page.finalUrl) + '": ' + page.faqs.length + ' FAQs, ' + page.images.length + ' images, ' + page.links.length + ' links' +
-      (live ? (page.snapshot.text ? '' : ' · Snapshot not read') + (page.toc.text ? '' : ' · TOC not read') : ''));
+      (page.snapshot.text ? '' : ' · Snapshot not read') + (page.toc.text ? '' : ' · TOC not read'));
+    if (!page.descriptionFound || String(page.descriptionText || '').length < 800) {
+      const msg = 'The report description was not found on this page, so nothing was checked and no credits were used. Check that the address is a report page (it has an "<Market> Overview" section); a preview page that needs a login needs KR_COOKIE in Vercel.';
+      prog.error(msg);
+      throw new Error(msg);
+    }
 
     const st = {
       id: 'pr' + (++seq), root: opts.resultsEl, opts: Object.assign({}, opts), mode: opts.mode, url: page.finalUrl || opts.url, page,
@@ -423,6 +462,8 @@
     // Already checked: show the log. Nothing is run again until "Check again" is clicked.
     if (prev.found && !opts.force) {
       st.issues = prevIssues;
+      // A saved part that did not run ("ERROR: ..." in the sheet) keeps the saved check "Incomplete".
+      KINDS.forEach((pair) => { const t = String((prev.sections || {})[pair[0]] || ''); if (/^ERROR: /.test(t)) st.errors[pair[0]] = t.slice(7); });
       st.saved = true;
       st.checkedBy = prev.by;
       st.checkedAt = prev.at;
@@ -439,7 +480,7 @@
       try {
         if (kind === 'facts') results.facts = await factRun(page, opts.web !== false, stp);
         else if (kind === 'dictionary') results.dictionary = await dictionaryRun(page);
-        else results[kind] = await KR.api('pagecheck', 'check', { kind, page });
+        else results[kind] = await callWithRetry(() => KR.api('pagecheck', 'check', { kind, page }));
         stp.done(labelOfKind(kind) + ': ' + (results[kind].issues || []).length + ' to change' + (kind === 'facts' && results.facts.reused ? ' · ' + results.facts.reused + ' fact(s) reused' : ''));
       } catch (e) {
         results[kind] = { status: 'Error', issues: [], error: e.message };
@@ -451,6 +492,7 @@
     // flagged (a British spelling) is listed once.
     const dict = results.dictionary || { issues: [] };
     delete results.dictionary;
+    if (dict.error) dict.issues = [{ severity: 'check', section: 'US English dictionary', quote: '', problem: 'The US English dictionary and company-name check did not run (' + dict.error + '). The AI spelling and grammar check above did run.', fix: 'Click "Check again" to run it, or paste the text in the Content tab.' }];
     if (!results.language) results.language = { status: 'OK', issues: [] };
     const quoted = new Set((results.language.issues || []).map((x) => String(x.quote || '').toLowerCase()));
     results.language.issues = (results.language.issues || []).concat((dict.issues || []).filter((x) => !quoted.has(String(x.quote || '').toLowerCase())));
@@ -484,7 +526,7 @@
 
     const sv = prog.step('Saving to the Google Sheet...');
     try {
-      const r = await KR.api('pagecheck', 'save', { mode: opts.mode, url: page.finalUrl || opts.url, requestedUrl: opts.url, reportName: page.h1, user: KR.userName(), results });
+      const r = await callWithRetry(() => KR.api('pagecheck', 'save', { mode: opts.mode, url: page.finalUrl || opts.url, requestedUrl: opts.url, reportName: page.h1, user: KR.userName(), results }));
       if (r.at) st.checkedAt = r.at;
       if (r.by) st.checkedBy = r.by;
       sv.done('Saved to the "' + r.sheet + '" sheet · ' + r.status + ' · the next check of this page shows this log');
