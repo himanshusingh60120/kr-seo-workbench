@@ -46,7 +46,7 @@ People outside the check team see no run buttons on the RD, Publish Check and Li
 | **Content** | Reserved for the Content team. | Content |
 | **DM** | **Headings chosen from the pasted content itself** (AI reads the whole text and decides H2 and H3; the standard section names are only the fallback), with a **Headings** table to change any level or wording and AI wording suggestions; segmentation table, internal links, one or more images (alt text only inside each image's HTML `alt` attribute); CMS boxes where the **meta title and description are built from the content's own figures** (market size by year, CAGR, forecast period), with the figures shown so they can be checked. | DM |
 | **Publish Check** | Preview URL → data consistency, facts, FAQs, infographic numbers vs content, spelling, meta, **the report's primary and must-use keywords**, links. | Publish Check, Fact Cache |
-| **Live Tracker** | Sync the reports sitemap → reports and revamps marked Live with their date → live checks (everything above **plus Report Snapshot and Table of Contents**). | Sitemap, Live Check, Research List, Fact Cache |
+| **Live Tracker** | Sync the reports sitemap → reports and revamps marked Live with their date → live checks (everything above **plus Report Snapshot and Table of Contents**). **Free page audit (no AI):** scores live pages (Research List, or every page in the sitemap) with the exact rules only, lowest score first, so the paid live check is spent only where it is needed. | Sitemap, Live Check, Page Audit, Research List, Fact Cache |
 | **Check results** | Every RD, Publish and Live check run by the check team, newest first, with all of its findings. Filter by type, report, URL or person. | reads RD, Publish Check, Live Check |
 | **API credits** | Shown only to the credit viewers: estimated cost this month and today, OpenAI calls, Jev decisions, Tavily searches against the 1,000 free a month, **Mangools lookups left (live from Mangools)**, usage by person, by feature and by day. | API Usage |
 
@@ -119,6 +119,12 @@ The AI can still occasionally miss a typo or raise a wrong item. Use the **Error
 5. **Deep check button** on every claim: OpenAI web search for that one claim (1 to 3 cents), only when clicked.
 6. **Unchanged RD:** if nothing changed since the last "Verify content" (within 24 hours, same browser), the saved results are shown. Hold **Shift** and click to force a full re-run. Saved results are cleared automatically whenever the checks are updated.
 
+7. **Cheap confirmation first (Publish / Live).** A fact is confirmed from the sentence's own official link, or one free Tavily search limited to official sources, before any OpenAI web search (`OFFICIAL_LITE_FIRST`). "Needs verification" is remembered for 14 days (`FACT_RETRY_DAYS`).
+8. **"Not a fact" is remembered.** Sentences Jev judged not to be outside facts are stored in the Fact Cache, so they are not sent to Jev again.
+9. **Monthly budget cap.** With `OPENAI_MONTHLY_BUDGET` set, paid OpenAI web searches stop when this month's OpenAI cost reaches it; every other check keeps running.
+10. **Free page audit** (Live Tracker): the exact rules on any number of pages at no AI cost; run the paid check on the lowest scores.
+11. **"Check all live" asks first**, with the number of reports and the estimated cost.
+
 Estimated cost: about 6 to 12 cents per report across the RD, publish and live stages (November 2026 prices). The **API credits** tab shows the real figures.
 
 ## Deploy and environment
@@ -157,7 +163,7 @@ Estimated cost: about 6 to 12 cents per report across the RD, publish and live s
 ## Notes
 
 - Live date = sitemap `lastmod` when first detected; revamps go Live when lastmod is on or after the approval date.
-- Snapshot/TOC: the tool tries the link on the page, then the preview URL, then the live URL.
+- Snapshot/TOC: the tool reads them from the website's data service (app.kingsresearch.com, the same data the tabs show; `KR_DATA_API`), and only if that fails tries the link on the page, then the preview URL, then the live URL. Both are checked in Publish Check too.
 - Each server call is limited to 60 s; long jobs are split into many calls by the browser.
 - A Deep check done after a Publish or Live check has been saved updates the Fact Cache, but not the row already written to the Publish Check or Live Check sheet.
 - The "Issue Count" saved to the RD sheet counts every issue found, including ones marked "not an error"; the Issue Decisions tab shows which were dismissed and by whom.
