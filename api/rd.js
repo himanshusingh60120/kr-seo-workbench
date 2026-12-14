@@ -15,6 +15,7 @@ const FC = require('../lib/factcheck');
 const jev = require('../lib/jev');
 const SRC = require('../lib/sources');
 const BUDGET = require('../lib/budget');
+const STD = require('../lib/standards');
 const { checkUrls } = require('../lib/linkcheck');
 
 // The AI sometimes files wording problems under "consistency". An item is a language item when it talks about
@@ -62,9 +63,15 @@ module.exports = handler({
     } catch (e) {
       aiError = e.message;
     }
-    // AI findings are kept only when the text they quote is really in the content.
-    const sorted = splitConsistency(checks.grounded(checks.normIssues(out.consistency, 'Consistency'), content));
-    const aiLanguage = checks.grounded(checks.normIssues(out.language, 'Language'), content);
+    // A reply without the lists that were asked for was not read: say so, never show it as "no problems".
+    if (!aiError && !Array.isArray(out.consistency) && !Array.isArray(out.language)) {
+      aiError = 'The AI answer could not be read, so the AI review did not run. Run the check again.';
+      out = {};
+    }
+    // AI findings are kept only when the text they quote is really in the content. "Fastest" or "largest" in two
+    // different segmentation categories is not a conflict (house rule 2).
+    const sorted = splitConsistency(STD.crossCategory(checks.grounded(checks.normIssues(out.consistency, 'Consistency'), content), content));
+    const aiLanguage = checks.collapse(checks.grounded(checks.normIssues(out.language, 'Language'), content));
     return {
       coverage,
       figures: fig.figures,

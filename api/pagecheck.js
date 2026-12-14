@@ -106,6 +106,8 @@ function figuresDigest(text) {
 // Infographic: masked values (XX.X%) are intentional and numbers the content does not mention are fine.
 const IMAGE_SKIP_RE = /\b(?:font|bold|styl\w*|layout|clarity|clarif\w*|label\w*|unspecified|does not specify|not specified|placeholder\w*|masked|uncorroborated|unsupported)\b|\bnot (?:given|mentioned|stated|specified|included|present|provided|confirmed|verifiable) in the description\b|\bnot in the description\b|\bdoes not (?:provide|give|mention|state|include)\b|\bnot (?:mentioned|supported|given|stated)\b[^.]{0,40}\bdescription\b|\bcannot be verified\b|\bnot verifiable\b|\bshould be verified\b|\bseems unusually\b|\bno contradictory\b|\bmay create confusion\b|\b[x]{1,3}(?:[.,][x]{1,3})?\s?%|\$\s?x{1,3}/i;
 const TOC_SKIP_RE = /compan(?:y|ies)|key players?|table of contents?["'\s]*(?:heading|label|title)|["']table of content["']/i;
+// A region or country named in a finding.
+const REGION_WORD_RE = /\b(?:north america|europe|asia[- ]pacific|middle east|africa|latin america|south (?:&|and) central america|south america|china|india|japan|germany|u\.s\.|united states)\b/i;
 // Labels of the website's own tabs are not part of the report text.
 const NAV_LABEL_RE = /^(?:table of contents?|report snapshot|description)$/;
 
@@ -124,8 +126,11 @@ function faqExact(pg) {
   }
   const kp = faqs.find((f) => /key (players|companies)|major (players|companies)|leading (players|companies)/i.test(f.q));
   if (companies.length && kp) {
+    // Compared without case, spacing, "&"/"and" or a trailing full stop ("Texas Instruments Incorporated.").
+    const nameKey = (x) => String(x || '').toLowerCase().replace(/&/g, ' and ').replace(/[.,]+(?=\s|$)/g, ' ').replace(/\s+/g, ' ').trim();
+    const answer = ' ' + nameKey(kp.a) + ' ';
     companies.forEach((c) => {
-      if (kp.a.indexOf(c) < 0) issues.push(issue('error', 'FAQ: key players', '"' + c + '" is in the key companies list but missing, or named differently, in the FAQ key players answer.', 'Use the exact name "' + c + '" in the FAQ answer.', c));
+      if (answer.indexOf(' ' + nameKey(c) + ' ') < 0) issues.push(issue('error', 'FAQ: key players', '"' + c + '" is in the key companies list but missing, or named differently, in the FAQ key players answer.', 'Use the exact name "' + c + '" in the FAQ answer.', c));
     });
   }
   return { issues, companies };
@@ -188,8 +193,8 @@ const KINDS = {
       system: P.qcSystem(),
       user: EDITOR + 'Also report two statements that contradict each other even when no number is involved (for example two different companies named as the acquirer in the same deal, or a region called both the largest and the second largest). Quote one statement and name the other in "problem".\n\n' + P.dataTask(pg, det.figures)
     });
-    const found = grounded(real(checks.normIssues(out.issues, 'Description')), pg.descriptionText + '\n' + checks.faqText(pg.faqs));
-    return checks.result(det.issues.concat(lintData, found), { figures: det.figures });
+    const found = STD.crossCategory(grounded(real(checks.normIssues(checks.aiList(out), 'Description')), pg.descriptionText + '\n' + checks.faqText(pg.faqs)), pg.descriptionText);
+    return checks.result(det.issues.concat(lintData, checks.collapse(found)), { figures: det.figures });
   },
 
   async faq(pg) {
@@ -201,7 +206,7 @@ const KINDS = {
     const out = await ai.chatJSON({ system: P.qcSystem(), user: EDITOR + P.faqTask(pg, companies) });
     const desc = lowerNorm(pg.descriptionText);
     // An FAQ answer that repeats the description word for word cannot contradict it.
-    const ai2 = grounded(real(checks.normIssues(out.issues, 'FAQs')), checks.faqText(faqs) + '\n' + pg.descriptionText).filter((x) => {
+    const ai2 = STD.crossCategory(grounded(real(checks.normIssues(checks.aiList(out), 'FAQs')), checks.faqText(faqs) + '\n' + pg.descriptionText), pg.descriptionText).filter((x) => {
       const q = lowerNorm(x.quote);
       return !(q.length > 40 && desc.indexOf(q.slice(0, 220)) >= 0 && /conflict|mismatch|differ|instead|incorrect|inconsistent|contradict|mix/i.test(x.problem));
     });
@@ -216,7 +221,7 @@ const KINDS = {
       system: P.qcSystem(),
       user: EDITOR + 'Check subject-verb agreement, tense, articles, prepositions, pronouns, singular and plural agreement, sentence fragments and run-ons, parallelism, comparative and superlative forms, punctuation that changes the grammar, and the same term spelled or capitalised two ways. Do not flag correct industry terms because a general dictionary lacks them.\n\n' + P.languageTask(text)
     });
-    const found = grounded(real(checks.normIssues(out.issues, 'Description')), text).filter((x) => !NAV_LABEL_RE.test(plain(x.quote)));
+    const found = checks.collapse(STD.crossCategory(grounded(real(checks.normIssues(checks.aiList(out), 'Description')), text).filter((x) => !NAV_LABEL_RE.test(plain(x.quote))), pg.descriptionText));
     return checks.result(lint.concat(found));
   },
 
@@ -244,8 +249,10 @@ const KINDS = {
       try {
         const out = await ai.chatJSON({ system: P.qcSystem(), user: EDITOR + 'Also report a misspelled word in the image text.\n\n' + P.imageTask(forImage, figures, img.alt), images: [img.src] });
         transcripts.push({ src: img.src, alt: img.alt, text: String(out.transcription || '') });
-        real(checks.normIssues(out.issues, 'Infographic'))
+        real(checks.normIssues(checks.aiList(out), 'Infographic'))
           .filter((x) => !IMAGE_SKIP_RE.test(x.problem + ' ' + x.quote + ' ' + x.fix))
+          // A regional figure in the image compared with the market's figure is not a contradiction (house rules).
+          .filter((x) => !(REGION_WORD_RE.test(x.quote) && !REGION_WORD_RE.test(String(x.problem).split(String(x.quote)).join(' '))))
           .forEach((x) => issues.push(Object.assign({}, x, { severity: x.severity === 'warning' ? 'check' : x.severity })));
       } catch (e) {
         issues.push(issue('check', 'Infographic', 'The image could not be read automatically (' + e.message + '): ' + img.src, 'Check the infographic manually.'));
@@ -258,7 +265,8 @@ const KINDS = {
     const issues = [];
     const m = pg.meta || {};
     const kw = String(pg.h1 || '').trim();
-    const kwl = kw.toLowerCase();
+    // The H1's short form in brackets ("Integrated Platform as a Service (IPaaS) Market") is not required in the meta.
+    const kwl = kw.toLowerCase().replace(/\s*\([^)]*\)\s*/g, ' ').replace(/\s+/g, ' ').trim();
     const add = (severity, problem, fix, quote) => issues.push(issue(severity, 'Meta & SEO', problem, fix, quote));
     if (!m.title) add('error', 'Meta title is missing.', 'Add a 50-60 character meta title that starts with the market name.');
     else {
@@ -339,8 +347,13 @@ const KINDS = {
       }
       if (!r.ok) {
         const blocked = [401, 403, 405, 429, 999].indexOf(r.status) >= 0;
-        if (!r.status && r.error === 'timeout') {
-          issues.push(issue('check', 'Links', 'The link did not answer within 20 seconds: ' + l.href, 'Open the link to confirm it works.', l.text));
+        if (!r.status && !/ENOTFOUND|EAI_AGAIN/.test(String(r.error || ''))) {
+          // No answer (timeout, connection refused, a site that blocks servers): not proof that the link is broken.
+          issues.push(issue('check', 'Links', 'The link did not answer the automated check (' + (r.error === 'timeout' ? 'no answer within 20 seconds' : r.error || 'no response') + '): ' + l.href, 'Open the link to confirm it works.', l.text));
+          return;
+        }
+        if (!r.status) {
+          issues.push(issue('error', 'Links', 'The link goes to a website address that does not exist: ' + l.href, 'Replace it with the official source\'s working address.', l.text));
           return;
         }
         issues.push(issue(blocked ? 'check' : 'error', 'Links',
@@ -364,7 +377,7 @@ const KINDS = {
     const figures = checks.marketFigures(pg.descriptionText);
     const out = await ai.chatJSON({ system: P.qcSystem(), user: EDITOR + P.snapshotTask(pg, figures) });
     // A snapshot finding must quote the snapshot itself.
-    return checks.result(grounded(real(checks.normIssues(out.issues, 'Report Snapshot')), s.text), { url: s.url });
+    return checks.result(grounded(real(checks.normIssues(checks.aiList(out), 'Report Snapshot')), s.text), { url: s.url });
   },
 
   async toc(pg) {
@@ -379,7 +392,16 @@ const KINDS = {
     try {
       const out = await ai.chatJSON({ system: P.qcSystem(), user: EDITOR + P.tocTask(pg, figures) });
       // A TOC finding must quote the TOC itself; findings that quote the description belong to the other checks.
-      list = grounded(real(checks.normIssues(out.issues, 'Table of Contents')), t.text).filter((x) => !TOC_SKIP_RE.test(x.problem + ' ' + x.quote));
+      const endYear = figures.period ? figures.period[1] : 0;
+      list = checks.collapse(grounded(real(checks.normIssues(checks.aiList(out), 'Table of Contents')), t.text)
+        .filter((x) => !TOC_SKIP_RE.test(x.problem + ' ' + x.quote))
+        // Region forms are an exact rule (lib/standards.js); it lists them once.
+        .filter((x) => !/middle east (?:and|&) africa|south (?:and|&) central america|region name/i.test(x.problem))
+        // "2023-2033" in a table title is the historical years plus the forecast, which is correct.
+        .filter((x) => {
+          const m = String(x.quote + ' ' + x.problem).match(/\b((?:19|20)\d{2})\s*[-\u2013]\s*((?:19|20)\d{2})\b/);
+          return !(endYear && m && Number(m[2]) === endYear && /forecast|period|years?/i.test(x.problem));
+        }));
     } catch (e) {
       list = [issue('check', 'Table of Contents', 'The AI part of the TOC check did not run (' + e.message + '); the exact checks above did.', 'Run the check again later for spelling and table titles.')];
     }
@@ -512,9 +534,17 @@ async function cheapConfirm(c) {
   return confirmedBy(c, best.r.url, best.r.title, 'Confirmed by an official source found by web search (' + hostOf(best.r.url) + ').', Math.round(best.p * 100) / 100);
 }
 
-async function verifyOfficial(c) {
+// deadline: the time (ms) by which this request must be done (Vercel stops a function after 60 s).
+async function verifyOfficial(c, deadline) {
   const cheap = await cheapConfirm(c);
   if (cheap) return cheap;
+  const left = (deadline || Date.now() + 50000) - Date.now();
+  if (left < 12000) {
+    return {
+      id: c.id, engine: 'official', label: 'Needs verification', verdict: 'Unverifiable', correction: '', sourceUrl: '', sourceTitle: '',
+      note: '[Needs verification] Not checked: this request ran out of time. Click "Check again" to check it.', confidence: null, cited: false, searched: false, searchError: 'time'
+    };
+  }
   // The monthly AI budget (lib/budget.js): no paid web search once it is used up. Not saved, so it is searched later.
   const gate = await BUDGET.webSearchAllowed();
   if (!gate.allowed) {
@@ -523,7 +553,7 @@ async function verifyOfficial(c) {
       note: '[Needs verification] ' + gate.note, confidence: null, cited: false, searched: false, searchError: 'budget'
     };
   }
-  const res = await ai.webSearchJSON({ instructions: officialSystem(), input: officialTask(c) });
+  const res = await ai.webSearchJSON({ instructions: officialSystem(), input: officialTask(c), timeoutMs: Math.min(45000, left - 4000) });
   const d = res.data || {};
   const raw = Array.isArray(d.results) ? d.results : (d.verdict ? [d] : []);
   const r = raw[0] || {};
@@ -665,7 +695,11 @@ module.exports = handler({
   async check(b) {
     const kind = String(b.kind || '');
     if (!Object.prototype.hasOwnProperty.call(KINDS, kind)) throw new HttpError(400, 'Unknown check "' + kind + '".');
-    return KINDS[kind](requirePage(b.page));
+    const pg = requirePage(b.page);
+    if (['data', 'faq', 'language', 'image'].indexOf(kind) >= 0 && (!pg.descriptionFound || String(pg.descriptionText || '').length < 800)) {
+      throw new HttpError(422, 'The report description was not found on this page, so this AI check was not run (no credits used). Open the page and confirm it is a report page with an "<Market> Overview" section.');
+    }
+    return KINDS[kind](pg);
   },
 
   // Verifies up to 3 facts against official sources (cheaper confirmation first, then OpenAI web search), each on
@@ -677,7 +711,7 @@ module.exports = handler({
     const claims = (Array.isArray(b.claims) ? b.claims : []).filter((c) => c && c.claim).slice(0, 3);
     if (!claims.length) return { results: [] };
     const t0 = Date.now();
-    const results = await Promise.all(claims.map((c) => verifyOfficial(c).catch((e) => ({
+    const results = await Promise.all(claims.map((c) => verifyOfficial(c, t0 + 50000).catch((e) => ({
       id: c.id, engine: 'official', label: 'Needs verification', verdict: 'Unverifiable', correction: '', sourceUrl: '', sourceTitle: '',
       note: '[Needs verification] The check failed: ' + e.message, confidence: null, cited: false, searched: false, searchError: e.message
     }))));
@@ -765,7 +799,9 @@ module.exports = handler({
         else if (x.severity === 'warning') warnings++;
       });
     });
-    const status = errors ? 'Fix required' : (warnings ? 'Review' : 'Pass');
+    const failed = Object.keys(COLUMNS).filter((k) => results[k] && results[k].error);
+    let status = errors ? 'Fix required' : (warnings ? 'Review' : 'Pass');
+    if (failed.length) status = (errors ? 'Fix required' : 'Incomplete') + ' (' + failed.length + ' check' + (failed.length > 1 ? 's' : '') + ' did not run: ' + failed.map((k) => COLUMNS[k]).join(', ') + ')';
     row['Status'] = status;
     row['Total Issues'] = total;
     await sheets.appendRows(mode === 'live' ? 'LIVE' : 'PUBLISH', [row]);
