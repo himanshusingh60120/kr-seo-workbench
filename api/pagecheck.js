@@ -19,13 +19,18 @@
 // "decide" records who accepted a correction (the "Issue Decisions" tab, Report = "PAGE <page address>"), and
 // "last" returns the saved check with those decisions, so a page that was already checked is shown from the log.
 
-const { handler, HttpError, nowIST, today, hostOf, isCompetitor, isChecker, competitors, cap } = require('../lib/http');
+const { handler, HttpError, nowIST, today, hostOf, isCompetitor, isChecker, competitors, cap, pool } = require('../lib/http');
 const page = require('../lib/page');
 const checks = require('../lib/checks');
 const ai = require('../lib/openai');
 const P = require('../lib/prompts');
 const sheets = require('../lib/sheets');
 const FC = require('../lib/factcheck');
+const jev = require('../lib/jev');
+const web = require('../lib/search');
+const SRC = require('../lib/sources');
+const BUDGET = require('../lib/budget');
+const STD = require('../lib/standards');
 const { checkUrls } = require('../lib/linkcheck');
 
 function requirePage(pg) {
@@ -105,38 +110,33 @@ const TOC_SKIP_RE = /compan(?:y|ies)|key players?|table of contents?["'\s]*(?:he
 const NAV_LABEL_RE = /^(?:table of contents?|report snapshot|description)$/;
 
 // ---------- official sources ----------
-// Government, regulator and institution websites.
-const OFFICIAL_HOST_RE = /\.(?:gov|mil|int|edu)(?:\.[a-z]{2})?$|\.(?:gc\.ca|gouv\.fr|nic\.in|go\.jp|go\.kr|gob\.[a-z]{2}|ac\.[a-z]{2})$|(?:^|\.)(?:europa\.eu|un\.org|who\.int|oecd\.org|iea\.org|worldbank\.org|imf\.org|wto\.org|opec\.org|irena\.org)$/;
-// Well-known third parties (used when the link text names no organization to compare with).
-const THIRD_PARTY_RE = /(?:wikipedia|prnewswire|businesswire|globenewswire|einpresswire|accesswire|openpr|reuters|bloomberg|yahoo|forbes|medium|linkedin|statista|cnbc|marketwatch|investopedia|facebook|twitter|x\.com|youtube|blogspot|wordpress|substack|quora|reddit)/;
-// Words that do not identify an organization.
-const ORG_STOP = new Set(('the and for with from inc incorporated ltd limited llc plc corp corporation company companies group holdings holding international ' +
-  'global national oil gas energy power petroleum natural technologies technology systems solutions services industries industry research market ' +
-  'markets bank ministry department agency administration authority commission association organization council institute university according report ' +
-  'january february march april may june july august september october november december based new announced').split(' '));
+// The rules live in lib/sources.js, shared with the RD fact-check and the link suggestions.
+const { OFFICIAL_HOST_RE, THIRD_PARTY_RE, orgTokens, officialSource } = SRC;
 
-// The words and short forms that should appear in an organization's own web address: "Baker Hughes Company (KOC)"
-// -> baker, hughes, koc. Short forms written in capitals count from 3 letters, other words from 4.
-function orgTokens(text) {
-  const out = new Set();
-  const t = String(text || '');
-  (t.match(/\b[A-Z][A-Z0-9]{2,9}\b/g) || []).forEach((a) => out.add(a.toLowerCase()));
-  (t.match(/[A-Za-z][A-Za-z0-9]+/g) || []).forEach((w) => {
-    const lw = w.toLowerCase();
-    if (lw.length >= 4 && !ORG_STOP.has(lw) && /^[A-Z]/.test(w)) out.add(lw);
-  });
-  const caps = (t.match(/\b[A-Z][a-z]+/g) || []).filter((w) => !ORG_STOP.has(w.toLowerCase()) || /^(Oil|Gas|Energy|National|International|Company|Corporation)$/.test(w));
-  if (caps.length >= 3) out.add(caps.map((w) => w.charAt(0)).join('').toLowerCase());
-  return Array.from(out).filter((x) => x.length >= 3);
+// The FAQ rules that need no AI: the page has FAQs, and every key company is named exactly in the key players answer.
+function faqExact(pg) {
+  const issues = [];
+  const companies = companyNames(pg);
+  const faqs = pg.faqs || [];
+  if (!faqs.length) {
+    issues.push(issue('warning', 'FAQs', 'No FAQs were found on the page.', 'Add the standard FAQs (growth, drivers, key players, challenges, fastest-growing region, opportunities).'));
+    return { issues, companies };
+  }
+  const kp = faqs.find((f) => /key (players|companies)|major (players|companies)|leading (players|companies)/i.test(f.q));
+  if (companies.length && kp) {
+    companies.forEach((c) => {
+      if (kp.a.indexOf(c) < 0) issues.push(issue('error', 'FAQ: key players', '"' + c + '" is in the key companies list but missing, or named differently, in the FAQ key players answer.', 'Use the exact name "' + c + '" in the FAQ answer.', c));
+    });
+  }
+  return { issues, companies };
 }
 
-// True when the address is a government / institution site, or the organization's own site.
-function officialSource(orgText, url) {
-  const h = hostOf(url);
-  if (!h) return false;
-  if (OFFICIAL_HOST_RE.test(h)) return true;
-  const flat = h.replace(/[^a-z0-9]/g, '');
-  return orgTokens(orgText).some((t) => flat.indexOf(t) >= 0);
+// The sentence of the description that holds this link text (its facts are what the linked page must state).
+function sentenceWith(text, linkText) {
+  const lt = String(linkText || '').trim().toLowerCase();
+  if (!lt) return '';
+  const line = String(text || '').split('\n').find((l) => l.toLowerCase().indexOf(lt) >= 0) || '';
+  return sentencesOf(line.replace(/^[-#\s]+/, '')).find((s) => s.toLowerCase().indexOf(lt) >= 0) || line;
 }
 
 // ---------- exact repetition ----------
@@ -193,19 +193,11 @@ const KINDS = {
   },
 
   async faq(pg) {
-    const issues = [];
-    const companies = companyNames(pg);
+    const ex = faqExact(pg);
+    const issues = ex.issues;
+    const companies = ex.companies;
     const faqs = pg.faqs || [];
-    if (!faqs.length) {
-      issues.push(issue('warning', 'FAQs', 'No FAQs were found on the page.', 'Add the standard FAQs (growth, drivers, key players, challenges, fastest-growing region, opportunities).'));
-      return checks.result(issues, { companies });
-    }
-    const kp = faqs.find((f) => /key (players|companies)|major (players|companies)|leading (players|companies)/i.test(f.q));
-    if (companies.length && kp) {
-      companies.forEach((c) => {
-        if (kp.a.indexOf(c) < 0) issues.push(issue('error', 'FAQ: key players', '"' + c + '" is in the key companies list but missing, or named differently, in the FAQ key players answer.', 'Use the exact name "' + c + '" in the FAQ answer.', c));
-      });
-    }
+    if (!faqs.length) return checks.result(issues, { companies });
     const out = await ai.chatJSON({ system: P.qcSystem(), user: EDITOR + P.faqTask(pg, companies) });
     const desc = lowerNorm(pg.descriptionText);
     // An FAQ answer that repeats the description word for word cannot contradict it.
@@ -299,17 +291,25 @@ const KINDS = {
     else if (/\/preview\//.test(m.canonical)) add('error', 'Canonical points to a preview URL: ' + m.canonical, 'The canonical must be the live /report/ URL.');
     if (!pg.preview && /noindex/i.test(m.robots || '')) add('error', 'Live page has robots "' + m.robots + '".', 'Remove noindex so the page can rank.');
     if (pg.faqsLdCount && (pg.faqs || []).length && pg.faqsLdCount !== pg.faqs.length) add('check', 'FAQ schema has ' + pg.faqsLdCount + ' questions but ' + pg.faqs.length + ' are visible.', 'Keep the FAQ schema in sync with the visible FAQs.');
-    return checks.result(issues, { meta: m });
+    // The report description's structure against market research standards (exact rules, no AI; lib/standards.js).
+    // Saved with Meta & SEO, so the sheet keeps its columns.
+    return checks.result(issues.concat(STD.structureCheck(pg)), { meta: m });
   },
 
   // Internal and external links. An external link must go to an official source: the organization's own website,
   // or a government, regulator or institution website. Third-party sites are flagged.
+  // Every official external link is also opened (no AI): its page must state the sentence's own names, numbers and
+  // dates, and a link to a home page instead of the page that states the fact is flagged.
   async links(pg) {
     const uniq = [];
     const seen = new Set();
     (pg.links || []).forEach((l) => { if (l && l.href && !seen.has(l.href)) { seen.add(l.href); uniq.push(l); } });
     const list = uniq.slice(0, 40);
+    // Status first; then the pages of the links that answered are read (one site is not asked twice at once).
     const res = await checkUrls(list.map((l) => l.href), 8);
+    const toProve = list.map((l, i) => ({ l, i })).filter((x) => (res[x.i] || {}).ok && !x.l.internal && !isCompetitor(x.l.href) && SRC.officialFor(x.l.text, sentenceWith(pg.descriptionText, x.l.text), x.l.href)).slice(0, 12);
+    const proved = await pool(toProve, 6, (x) => SRC.pageProof(x.l.href, { sentence: sentenceWith(pg.descriptionText, x.l.text), anchor: x.l.text }));
+    const proofs = new Map(toProve.map((x, k) => [x.i, proved[k]]));
     const issues = [];
     list.forEach((l, i) => {
       const r = res[i] || {};
@@ -326,9 +326,23 @@ const KINDS = {
           issues.push(issue('warning', 'External link', 'The link on "' + l.text + '" goes to ' + h + ', which is not the organization\'s own website or a government or regulator website.',
             'Link the official source instead: the organization\'s own press release, newsroom or report page.', l.text));
         }
+        let path = '/';
+        try { path = new URL(l.href).pathname; } catch (e) { /* keep "/" */ }
+        if (/^\/?(?:index\.\w+|en\/?|home\/?)?$/i.test(path)) {
+          issues.push(issue('warning', 'External link', 'The link on "' + l.text + '" goes to the home page of ' + h + ', not to the page that states this fact.', 'Link the exact page: the press release, report or regulation page.', l.text));
+        } else {
+          const p = proofs.get(i);
+          if (p && p.status === 'missing') {
+            issues.push(issue('check', 'External link', 'The page this link goes to (' + h + ') does not mention ' + p.missing.join(', ') + ' from the sentence.', 'Confirm the link points to the page that states this fact, not a general page.', l.text));
+          }
+        }
       }
       if (!r.ok) {
         const blocked = [401, 403, 405, 429, 999].indexOf(r.status) >= 0;
+        if (!r.status && r.error === 'timeout') {
+          issues.push(issue('check', 'Links', 'The link did not answer within 20 seconds: ' + l.href, 'Open the link to confirm it works.', l.text));
+          return;
+        }
         issues.push(issue(blocked ? 'check' : 'error', 'Links',
           blocked ? 'Link returned HTTP ' + r.status + ' (the site may block automated checks): ' + l.href : 'Broken link (' + (r.status || r.error || 'no response') + '): ' + l.href,
           blocked ? 'Open the link manually to confirm it works.' : 'Replace it with a working source URL.', l.text));
@@ -342,7 +356,11 @@ const KINDS = {
 
   async snapshot(pg) {
     const s = pg.snapshot || {};
+    // A preview page may not have its Snapshot yet: nothing to check, and nothing to report.
+    if (!s.text && pg.preview) return checks.result([], { url: s.url || '', note: 'No Snapshot yet' });
     if (!s.text) return checks.result([issue('check', 'Report Snapshot', 'The Report Snapshot tab could not be read' + (s.error ? ' (' + s.error + ')' : '') + '.', 'Open the Snapshot tab and confirm it loads.')], { url: s.url || '' });
+    // Read from the website's data service (lib/page.js): every figure and segment is compared exactly, without AI.
+    if ((s.data && s.data.length) || (s.scope && s.scope.length)) return checks.result(STD.snapshotCheck(pg), { url: s.url, exact: true });
     const figures = checks.marketFigures(pg.descriptionText);
     const out = await ai.chatJSON({ system: P.qcSystem(), user: EDITOR + P.snapshotTask(pg, figures) });
     // A snapshot finding must quote the snapshot itself.
@@ -351,12 +369,21 @@ const KINDS = {
 
   async toc(pg) {
     const t = pg.toc || {};
+    if (!t.text && pg.preview) return checks.result([], { url: t.url || '', note: 'No TOC yet' });
     if (!t.text) return checks.result([issue('check', 'Table of Contents', 'The Table of Contents tab could not be read' + (t.error ? ' (' + t.error + ')' : '') + '.', 'Open the TOC tab and confirm it loads.')], { url: t.url || '' });
+    // Numbering, the segment chapters, the regions and their countries, and chapters about another market are
+    // checked exactly (lib/standards.js); the AI reads the rest (spelling, table and figure titles).
+    const exact = STD.tocCheck(pg);
     const figures = checks.marketFigures(pg.descriptionText);
-    const out = await ai.chatJSON({ system: P.qcSystem(), user: EDITOR + P.tocTask(pg, figures) });
-    // A TOC finding must quote the TOC itself; findings that quote the description belong to the other checks.
-    const list = grounded(real(checks.normIssues(out.issues, 'Table of Contents')), t.text).filter((x) => !TOC_SKIP_RE.test(x.problem + ' ' + x.quote));
-    return checks.result(list, { url: t.url });
+    let list = [];
+    try {
+      const out = await ai.chatJSON({ system: P.qcSystem(), user: EDITOR + P.tocTask(pg, figures) });
+      // A TOC finding must quote the TOC itself; findings that quote the description belong to the other checks.
+      list = grounded(real(checks.normIssues(out.issues, 'Table of Contents')), t.text).filter((x) => !TOC_SKIP_RE.test(x.problem + ' ' + x.quote));
+    } catch (e) {
+      list = [issue('check', 'Table of Contents', 'The AI part of the TOC check did not run (' + e.message + '); the exact checks above did.', 'Run the check again later for spelling and table titles.')];
+    }
+    return checks.result(exact.concat(list), { url: t.url });
   }
 };
 
@@ -412,7 +439,90 @@ function officialTask(c) {
     'CLAIM: ' + cap(c.claim, 600) + '\nSENTENCE IN THE ARTICLE: "' + cap(c.sentence, 900) + '"';
 }
 
+// ---------- cheaper confirmation before the OpenAI web search ----------
+// An OpenAI web search costs about 1.4 cents a fact (the "API credits" tab shows about 8,000 input tokens of search
+// results per fact), and it was about 90% of the cost of a Live check. Two cheaper ways are tried first:
+//   1. The sentence's own link, when it goes to an official source: the page is read and Jev judges it (no search).
+//   2. One web search on the free Tavily credits (lib/search.js); only results on official sources count, and Jev
+//      judges their titles and summaries.
+// Only a clear confirmation is taken from these. A conflict, no official result, a missing Jev or Tavily key, or used
+// up Tavily credits all go on to the OpenAI web search, which reads the full page and can write the correction.
+// OFFICIAL_LITE_FIRST=false in Vercel sends every fact straight to the OpenAI web search (the old behaviour).
+const OFFICIAL_RELATION = {
+  confirms: 'This result reports the same event or fact as the claim, with the same names, dates and numbers',
+  conflicts: 'This result is about the same event or fact but gives a different date, number or name than the claim',
+  unrelated: 'This result is about something else, or does not mention this fact'
+};
+
+function liteFirst() {
+  return String(process.env.OFFICIAL_LITE_FIRST || 'true').toLowerCase() !== 'false' && jev.configured();
+}
+
+function confirmedBy(c, url, title, note, confidence) {
+  return {
+    id: c.id, engine: 'official', label: 'Verified', verdict: 'Supported', correction: '',
+    sourceUrl: url, sourceTitle: title || '', note: '[Verified] ' + note,
+    confidence: typeof confidence === 'number' ? confidence : null, cited: true, searched: true, searchError: ''
+  };
+}
+
+// Returns a "Verified" result, or null when the OpenAI web search must decide.
+async function cheapConfirm(c) {
+  if (!liteFirst()) return null;
+  const T = FC.minConfidence();
+
+  // 1. The page the sentence links to.
+  const link = String(c.linkUrl || '').trim();
+  if (/^https?:\/\//i.test(link) && !isCompetitor(link) && SRC.officialFor(c.anchor, c.sentence, link)) {
+    try {
+      const r = await FC.verifyByLink(c, '');
+      if (r.verdict === 'Supported' && r.sourceUrl) return confirmedBy(c, r.sourceUrl, r.sourceTitle, 'Confirmed by the official page this sentence links to.', r.confidence);
+    } catch (e) { /* go on to the search */ }
+  }
+
+  // 2. One free search; only official sources about this claim count.
+  let results;
+  try {
+    results = await web.search(String(c.claim || c.sentence || '').replace(/\s+/g, ' ').trim().slice(0, 220), 8);
+  } catch (e) {
+    return null; // no search key, free credits used up, or the service is down
+  }
+  const found = (results || []).filter((x) => x && x.url && !isCompetitor(x.url) && !/kingsresearch\.com/i.test(x.url) &&
+    SRC.officialFor(c.anchor, c.sentence, x.url) && FC.relevantSource(c, x.url, x.title + ' ' + x.snippet)).slice(0, 4);
+  if (!found.length) return null;
+  const state = 'CLAIM: ' + cap(c.claim, 600) + '\nSENTENCE IN THE REPORT: ' + cap(c.sentence, 900) + '\nTODAY: ' + today() + '\n\nSEARCH RESULTS:\n' +
+    found.map((x, i) => 'R' + (i + 1) + ' | ' + cap(x.title, 160) + ' | ' + hostOf(x.url) + (x.date ? ' | ' + x.date : '') + '\n' + cap(x.snippet, 700)).join('\n\n');
+  const questions = {};
+  found.forEach((x, i) => {
+    questions['r' + (i + 1)] = { type: 'choice', instructions: 'How does search result R' + (i + 1) + ' relate to the claim?', options: OFFICIAL_RELATION };
+  });
+  let ans;
+  try { ans = await jev.decide(state, questions); } catch (e) { return null; }
+  let best = null;
+  let conflict = false;
+  found.forEach((x, i) => {
+    const a = ans['r' + (i + 1)];
+    if (!a) return;
+    if (jev.optionProb(a, 'conflicts') >= 0.5) conflict = true;
+    const p = jev.optionProb(a, 'confirms');
+    if (!best || p > best.p) best = { p, r: x };
+  });
+  // A possible conflict is left to the OpenAI web search, which can read the page and write the correction.
+  if (conflict || !best || best.p < T) return null;
+  return confirmedBy(c, best.r.url, best.r.title, 'Confirmed by an official source found by web search (' + hostOf(best.r.url) + ').', Math.round(best.p * 100) / 100);
+}
+
 async function verifyOfficial(c) {
+  const cheap = await cheapConfirm(c);
+  if (cheap) return cheap;
+  // The monthly AI budget (lib/budget.js): no paid web search once it is used up. Not saved, so it is searched later.
+  const gate = await BUDGET.webSearchAllowed();
+  if (!gate.allowed) {
+    return {
+      id: c.id, engine: 'official', label: 'Needs verification', verdict: 'Unverifiable', correction: '', sourceUrl: '', sourceTitle: '',
+      note: '[Needs verification] ' + gate.note, confidence: null, cited: false, searched: false, searchError: 'budget'
+    };
+  }
   const res = await ai.webSearchJSON({ instructions: officialSystem(), input: officialTask(c) });
   const d = res.data || {};
   const raw = Array.isArray(d.results) ? d.results : (d.verdict ? [d] : []);
@@ -433,7 +543,7 @@ async function verifyOfficial(c) {
     correction = '';
     url = '';
     note = 'Web search was not available' + (res.searchError ? ' (' + res.searchError + ')' : '') + ', so no official source could be read.';
-  } else if (label !== 'Needs verification' && !(url && officialSource(String(c.anchor || '') + ' ' + String(c.sentence || ''), url))) {
+  } else if (label !== 'Needs verification' && !(url && SRC.officialFor(c.anchor, c.sentence, url))) {
     // The verdict stands only on an official source.
     note = (url ? 'Only a third-party source was found (' + hostOf(url) + '), which is not accepted. ' : 'No official source was given. ') + note;
     label = 'Needs verification';
@@ -463,7 +573,91 @@ async function readDecisions(target) {
   return Array.from(latest.values());
 }
 
+// ---------- free page audit (no AI) ----------
+// Reads a page and runs only the exact rules: meta and structure, the Report Snapshot and TOC, the data rules (CAGR
+// and share maths, figures against the Overview), US English and house style, repeated sentences, the FAQ key
+// players, and links (status, official sources, home-page links, linked pages that do not state the sentence).
+// No AI and no paid search: it costs nothing, so every live page can be audited, and the paid full check is kept
+// for the pages that need it. Score: 100, minus 8 per kind of error, 3 per kind of warning, 1 per kind of item to check.
+const AUDIT_KINDS = ['meta', 'snapshot', 'toc', 'data', 'language', 'faq', 'links'];
+
+async function auditPage(pg) {
+  const lint = checks.lint(pg.descriptionText + '\n\nFAQS:\n' + checks.faqText(pg.faqs));
+  const s = pg.snapshot || {};
+  const t = pg.toc || {};
+  const unread = (what, x) => (pg.preview ? [] : [issue('check', what, 'The ' + what + ' could not be read' + (x.error ? ' (' + x.error + ')' : '') + '.', 'Open the ' + what + ' tab and confirm it loads.')]);
+  const both = await Promise.all([KINDS.meta(pg), KINDS.links(pg)]);
+  const parts = {
+    meta: both[0].issues,
+    snapshot: (s.data && s.data.length) || (s.scope && s.scope.length) ? STD.snapshotCheck(pg) : unread('Report Snapshot', s),
+    toc: t.text ? STD.tocCheck(pg) : unread('Table of Contents', t),
+    data: checks.figuresCheck(pg.descriptionText).issues.concat(lint.filter((i) => i.category === 'data')),
+    language: lint.filter((i) => i.category !== 'data').concat(repeatedSentences(pg.descriptionText)),
+    faq: faqExact(pg).issues,
+    links: both[1].issues
+  };
+  const issues = [];
+  AUDIT_KINDS.forEach((k) => checks.strip(checks.dedupe(parts[k] || [])).forEach((x) => issues.push(Object.assign({ kind: k }, x))));
+  const c = { error: 0, warning: 0, check: 0 };
+  issues.forEach((x) => { if (c[x.severity] !== undefined) c[x.severity]++; });
+  // The score counts each kind of problem once (nine dates written day-month-year are one slip, not nine).
+  const kinds = { error: new Set(), warning: new Set(), check: new Set() };
+  issues.forEach((x) => { if (kinds[x.severity]) kinds[x.severity].add(x.section + '|' + x.problem); });
+  return {
+    issues, counts: c,
+    score: Math.max(0, 100 - 8 * kinds.error.size - 3 * kinds.warning.size - kinds.check.size),
+    status: c.error ? 'Fix required' : (c.warning ? 'Review' : 'Pass')
+  };
+}
+
 module.exports = handler({
+  // Free page audit of one page (no AI), saved to the "Page Audit" tab. Check team only.
+  async audit(b, req) {
+    const by = requireChecker(req);
+    const pg = await page.extract(b.url);
+    const a = await auditPage(pg);
+    const row = {
+      'Audited At': nowIST(), 'URL': pg.finalUrl || String(b.url || ''), 'Report Name': pg.h1 || '', 'Audited By': by,
+      'Score': a.score, 'Status': a.status, 'Errors': a.counts.error, 'Warnings': a.counts.warning, 'Checks': a.counts.check,
+      'Findings': summarize({ issues: a.issues })
+    };
+    let saveError = '';
+    try { await sheets.appendRows('AUDIT', [row]); } catch (e) { saveError = e.message; }
+    return Object.assign({ url: row['URL'], report: row['Report Name'], at: row['Audited At'], by, saveError }, a);
+  },
+
+  // The newest audit of every page, lowest score first.
+  async audits() {
+    const rows = await sheets.readTab('AUDIT');
+    const latest = new Map();
+    rows.forEach((r) => { const k = normUrl(r['URL']); if (k) latest.set(k, r); });
+    const list = Array.from(latest.values()).map((r) => ({
+      at: String(r['Audited At'] || ''), url: String(r['URL'] || ''), report: String(r['Report Name'] || ''), by: String(r['Audited By'] || ''),
+      score: Number(r['Score']) || 0, status: String(r['Status'] || ''), errors: Number(r['Errors']) || 0, warnings: Number(r['Warnings']) || 0,
+      checks: Number(r['Checks']) || 0, findings: String(r['Findings'] || '')
+    })).sort((x, y) => x.score - y.score || (y.errors - x.errors));
+    return { audits: list, total: list.length };
+  },
+
+  // The pages to audit next: never audited first, then the oldest audits.
+  // scope "research" = live reports in the Research List; "sitemap" = every report in the Sitemap tab (sync it first).
+  async auditTargets(b, req) {
+    requireChecker(req);
+    const count = Math.max(1, Math.min(Number(b.count) || 25, 200));
+    const sitemapScope = b.scope === 'sitemap';
+    const both = await Promise.all([sheets.readTab(sitemapScope ? 'SITEMAP' : 'RESEARCH'), sheets.readTab('AUDIT')]);
+    const last = new Map();
+    both[1].forEach((r) => { const k = normUrl(r['URL']); if (k) last.set(k, String(r['Audited At'] || '')); });
+    let pages = sitemapScope
+      ? both[0].filter((r) => r['URL'] && !/^no/i.test(String(r['In Sitemap'] || ''))).map((r) => ({ url: String(r['URL']), name: String(r['Name'] || '') }))
+      : both[0].filter((r) => r['Live Status'] === 'Live' && r['Live URL']).map((r) => ({ url: String(r['Live URL']), name: String(r['Report Name'] || '') }));
+    const seen = new Set();
+    pages = pages.filter((p) => { const k = normUrl(p.url); if (!k || seen.has(k)) return false; seen.add(k); return true; });
+    pages.forEach((p) => { p.lastAudit = last.get(normUrl(p.url)) || ''; });
+    pages.sort((x, y) => (x.lastAudit < y.lastAudit ? -1 : (x.lastAudit > y.lastAudit ? 1 : 0)));
+    return { pages: pages.slice(0, count), total: pages.length, audited: pages.filter((p) => p.lastAudit).length };
+  },
+
   async extract(b) {
     return page.extract(b.url);
   },
@@ -474,17 +668,30 @@ module.exports = handler({
     return KINDS[kind](requirePage(b.page));
   },
 
-  // Verifies up to 3 facts against official sources (OpenAI web search), each on its own so sources are not mixed
-  // up. Definite findings are remembered in the Fact Cache; "Needs verification" is not, so it is tried again.
+  // Verifies up to 3 facts against official sources (cheaper confirmation first, then OpenAI web search), each on
+  // its own so sources are not mixed up. Every finding of a search that really ran is remembered in the Fact Cache.
+  // "Needs verification" is reused for FACT_RETRY_DAYS only (lib/factcheck.js), and sooner when the sentence gets a
+  // link (public/js/pagereview.js), so "Check again" does not pay for the same failed search again.
   async verify(b, req) {
     requireChecker(req);
     const claims = (Array.isArray(b.claims) ? b.claims : []).filter((c) => c && c.claim).slice(0, 3);
     if (!claims.length) return { results: [] };
+    const t0 = Date.now();
     const results = await Promise.all(claims.map((c) => verifyOfficial(c).catch((e) => ({
       id: c.id, engine: 'official', label: 'Needs verification', verdict: 'Unverifiable', correction: '', sourceUrl: '', sourceTitle: '',
       note: '[Needs verification] The check failed: ' + e.message, confidence: null, cited: false, searched: false, searchError: e.message
     }))));
-    try { await FC.saveCache(claims, results.filter((r) => r.label !== 'Needs verification'), String(b.reportName || '')); } catch (e) { /* a sheet error must not fail the check */ }
+    // A sentence without a link gets the official page as its suggested source link. That page is opened first
+    // (no AI): it must state the sentence's own names, numbers and dates. Skipped when time is short (60 s limit).
+    if (Date.now() - t0 < 40000) {
+      await Promise.all(results.map(async (r) => {
+        const c = claims.find((x) => String(x.id) === String(r.id));
+        if (!c || !r.sourceUrl || c.linkUrl || ['Verified', 'Likely accurate'].indexOf(r.label) < 0 || /official page this sentence links to/.test(r.note)) return;
+        r.proof = await SRC.pageProof(r.sourceUrl, c);
+        r.note = r.note + ' ' + SRC.proofNote(r.proof);
+      }));
+    }
+    try { await FC.saveCache(claims, results, String(b.reportName || '')); } catch (e) { /* a sheet error must not fail the check */ }
     return { results, labels: LABELS };
   },
 
