@@ -145,6 +145,9 @@ lib/* -> Google Sheets API / Mangools / OpenAI / Jev / Tavily / kingsresearch.co
 | `sitemap.js` | Fetches and parses the KR sitemaps (report, blog, press). |
 | `page.js` | Fetches and parses a KR report page: description, FAQs, images, links, meta, and the Report Snapshot and Table of Contents tabs. Uses `KR_COOKIE` if preview pages need a login. Uses cheerio. |
 | `linkcheck.js` | Checks URL status codes. |
+| `sources.js` | Which websites are **official sources** (the organization's own site, government, regulator, intergovernmental bodies; never news, wires, social media or report sellers), judged by the organization that carries the link (`officialFor`), and `pageProof`: opens a source page (no AI) and checks it states the sentence's own names, numbers and dates. Used by Publish/Live, the RD fact-check and every link suggestion. |
+| `budget.js` | The monthly AI budget (`OPENAI_MONTHLY_BUDGET`): `webSearchAllowed()` reads this month's OpenAI cost from "API Usage" (at most every 5 minutes) and stops paid OpenAI web searches once it reaches the budget. |
+| `standards.js` | Market research standards checked exactly, without AI: `snapshotCheck` (Snapshot figures, periods, regions and Market Scope against the description), `tocCheck` (numbering, chapters about another market, segment and region chapters against the segmentation), `structureCheck` (standard sections, subtitle against the segmentation table, Oxford comma, key companies, dated developments, regions discussed). |
 
 ### public/ (the browser side)
 | File | Purpose |
@@ -184,6 +187,7 @@ Headers are written by the tool. Columns are matched by position: never reorder 
 | Fact Cache | Key, Sentence, Claim, Anchor, Date, Verdict, Correction, Source URL, Source Title, Note, Engine, Confidence, Checked At, Report |
 | Issue Decisions | At, By, Report, Decision, Section, Severity, Problem, Quote, Key (rows are only added; the latest row per Report + Key is the current decision) |
 | Users | Email, Salt, Password Hash, Must Change, Created At, Updated At, Last Login (private sheet, or hidden and protected tab) |
+| Page Audit | Audited At, URL, Report Name, Audited By, Score, Status, Errors, Warnings, Checks, Findings (the free audit; the newest row per URL is current) |
 | **API Usage** | At, User, Endpoint, Action, OpenAI Calls, OpenAI Input Tokens, OpenAI Output Tokens, OpenAI Web Searches, OpenAI Cost USD, Jev Calls, Jev Cost USD, Tavily Searches, Serper Searches, Mangools Lookups, Total Cost USD (one row per request that used a paid service) |
 
 "Sheet1" in KR-Process is unused. RD, Publish Check and Live Check rows store each finding as one line,
@@ -217,6 +221,8 @@ List: Not live, Revamp pending, Live.
 | `FACT_ENGINE` | auto | `lite` (search + Jev), `deep` (OpenAI web search), `both` (compare). Auto = lite when a Jev key is set. |
 | `FACT_MIN_CONFIDENCE` | 0.8 | Jev confidence needed for a verdict to stand. |
 | `FACT_CACHE_DAYS` | 180 | |
+| `FACT_RETRY_DAYS` | 14 | Publish / Live: how long a "Needs verification" is reused before the fact is searched again (0 = every check). |
+| `OFFICIAL_LITE_FIRST` | true | Publish / Live facts: try the sentence's official link and one free Tavily search (official sources only, judged by Jev) before the OpenAI web search. |
 | `FACT_TRIAGE`, `DECISION_ENGINE` | jev | Set to `openai` to stop using Jev for those jobs. |
 | `JEV_MODEL`, `JEV_GATEWAY_MODEL` | jev-latest, typesafe-ai/jev | |
 | `OPENAI_PRICE_IN`, `OPENAI_PRICE_OUT` | 0.40, 1.60 | USD per million tokens, for the credit counter. |
@@ -233,6 +239,7 @@ List: Not live, Revamp pending, Live.
 | `SITE_BASE` | https://www.kingsresearch.com | |
 | `APP_TIMEZONE` | Asia/Kolkata | |
 | `KR_COOKIE` | none | Only if preview pages need a login. |
+| `KR_DATA_API` | https://app.kingsresearch.com/api/v2/report/ | The website's data service; the Report Snapshot and TOC are read from it (`viewss`, `viewsg`, `toc` + report id). |
 
 As of 2026-11-23 it is not confirmed whether `TAVILY_API_KEY`, `TYPESAFE_API_KEY` and `USERS_SHEET_ID` have been
 added in Vercel. The Setup dialog in the tool shows which keys are set.
@@ -408,6 +415,73 @@ House rules given to the AI are in `lib/prompts.js` (`HOUSE_RULES`).
   stop" warnings; `blocks.js` was rewritten to prevent it, and the source of that paste was never confirmed.
 - **Vercel plan:** Hobby is non-commercial only; decide on Pro.
 - The `_superseded (safe to delete)` folder can be emptied at any time (it also holds `_escape_test.js`).
+
+### Fact-check cost cut (branch cut-fact-check-credits, 2026-12-14, untested until deployed)
+
+The "API Usage" tab showed that on 2026-12-14 three Live checks cost USD 0.467, of which USD 0.419 (90%) was
+`pagecheck.verify`: one OpenAI web search per fact (about 8,000 input tokens of search results each, about 1.4 cents
+a fact, up to 12 facts a page), while the 1,000 free Tavily searches were not used at all. Changes:
+
+- `api/pagecheck.js` `cheapConfirm`: before the OpenAI web search, the sentence's own link (if it is an official
+  source) is read and judged by Jev, then one Tavily search is made and only official results count. Only a clear
+  confirmation is taken; conflicts and everything else still go to the OpenAI web search (`OFFICIAL_LITE_FIRST`).
+- `officialSource` / `OFFICIAL_HOST_RE`: gov.uk, national government sites (regjeringen.no, canada.ca ...), UN and
+  other intergovernmental bodies (unesco.org ...) and two-letter company names (TE Connectivity -> te.com) are now
+  official. Before this they were turned into false "Needs verification" items (seen on 2026-12-14 for gov.uk,
+  regjeringen.no, whc.unesco.org and te.com), which were then searched again on every check.
+- "Needs verification" is saved to the Fact Cache and reused for `FACT_RETRY_DAYS`; `pagereview.js` checks it again
+  sooner when the sentence now has a link.
+- Live Tracker "Check all live" asks first, with the number of reports and the estimated cost.
+
+### Robust checks (same branch, 2026-12-14, untested until deployed)
+
+Found on the live tool: the Report Snapshot and TOC tabs are drawn in the browser from the website's data service,
+so the server read only empty placeholders and the two AI checks on them checked nothing. The market-size parser
+missed the current Overview wording ("market was valued at ...", "grow from ... to reach ..."), so the CAGR and
+share maths did not run, and `keyCompanies` took "What strategies are key players adopting?" for the list heading.
+Changes (no new AI calls; the Snapshot AI call is replaced by exact rules):
+
+- `lib/page.js` reads the Snapshot (figures + Market Scope) and the TOC from `KR_DATA_API`; a tab page with only
+  placeholders counts as unread. Snapshot and TOC are checked in Publish Check too.
+- `lib/standards.js` (new): exact Snapshot, TOC and structure checks (see section 5). Structure is saved with Meta & SEO.
+- `lib/checks.js`: US English (British spellings by word family, names left alone; day-month-year dates; "per cent";
+  amounts or units written two ways; an abbreviation used before it is spelled out), "Rest of North America",
+  the Overview parser, `keyCompanies`, no share-vs-total check for a share of a regional market (open item fixed),
+  no "paragraph without a full stop" on segmentation table rows.
+- `lib/sources.js` (new): one official-source rule everywhere; link suggestions (RD and Publish/Live) only for an
+  official source whose page states the sentence; third-party pages are given as a lead, never as the link. Existing
+  external links are opened: a link to a home page, or to a page that does not mention the sentence, is flagged.
+- `public/js/pagereview.js` runs the Content tab's dictionary and company-name check (no AI) on the page;
+  `public/js/content.js` now finds the key players list even when an FAQ question mentions key players later.
+- Prompts: house rule 11 (US English); the TOC prompt leaves numbering, segments and regions to the exact rules.
+- Tested offline on the live Electric Ship and Automotive Connectors pages (AI faked): every finding real, and ten
+  planted mistakes caught. Not seen: the TOC company profiles use other names than the key companies list
+  ("VARD AS" / "Vard Group AS"); not flagged, because the owner ruled out company checks in the TOC.
+
+### Credit structure and free page audit (same branch, 2026-12-14, untested until deployed)
+
+- `lib/budget.js`: `OPENAI_MONTHLY_BUDGET` is now a real cap on paid OpenAI web searches (Publish/Live facts become
+  "Needs verification (monthly budget reached)", not cached; the RD Deep check answers HTTP 402 with the reason;
+  RD facts fall back to the free engine). The API credits tab says when searches are paused.
+- `lib/factcheck.js`: sentences Jev judged not to be outside facts are stored in the Fact Cache as "Not a fact"
+  (Engine "triage") and skipped next time, so re-checks and Publish -> Live do not ask Jev again.
+- Free page audit (`api/pagecheck.js` `audit`, `audits`, `auditTargets`; Live Tracker card; "Page Audit" tab, created
+  on first write): extract + exact rules only (meta and structure, Snapshot, TOC, data rules, US English, repeated
+  sentences, FAQ key players, links). Score = 100 - 8 per kind of error - 3 per kind of warning - 1 per kind of check.
+  Tested on 11 live pages (about 3 to 7 s each, 0 paid calls) and in a local copy of the tool with paid services faked.
+- Older-layout pages get one "older layout, plan a revamp" finding instead of one warning per missing section; region
+  lists without "and Rest of" are one finding; country lists are not "paragraphs without a full stop"; image alt text
+  and well-known short forms (EU, USD ...) are left out of the abbreviation rule; the key companies list stops at
+  "Recent Developments"; accented names match their web address (Sjogren's Foundation -> sjogrens.org).
+
+### Ideas not built yet
+
+- Weekly automatic free audit with an email or Slack summary of the lowest scores (needs Vercel Pro for crons).
+- Free exact checks in the RD tab before the AI review (structure, segmentation, US English), so the writer fixes them
+  first and the AI review runs on cleaner text.
+- A shared "ignore word" list in the sheet (the Content tab's list is per browser).
+- Per-writer error trends from the Issue Decisions and audit logs, as a monthly one-page report.
+- Company profile names in the TOC against the key companies list (left out on purpose so far).
 
 ## 13. Key decisions, in order
 

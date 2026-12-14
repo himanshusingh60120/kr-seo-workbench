@@ -13,6 +13,8 @@ const P = require('../lib/prompts');
 const sheets = require('../lib/sheets');
 const FC = require('../lib/factcheck');
 const jev = require('../lib/jev');
+const SRC = require('../lib/sources');
+const BUDGET = require('../lib/budget');
 const { checkUrls } = require('../lib/linkcheck');
 
 // The AI sometimes files wording problems under "consistency". An item is a language item when it talks about
@@ -158,6 +160,8 @@ module.exports = handler({
     const claims = list.map((c, i) => {
       const lower = c.sentence.toLowerCase();
       const source = links.find((l) => /^https?:\/\//i.test(l.href) && !/kingsresearch\.com/i.test(l.href) && lower.indexOf(l.text) >= 0);
+      // A reused verdict's source is marked official or not, so a third-party page is never suggested as the link.
+      if (c.cached && c.cached.sourceUrl) c.cached.official = SRC.officialFor(c.anchor, c.sentence, c.cached.sourceUrl);
       return {
         id: i + 1,
         key: c.key,
@@ -182,7 +186,17 @@ module.exports = handler({
   async verify(b) {
     const claims = (Array.isArray(b.claims) ? b.claims : []).filter((c) => c && c.claim).slice(0, 4);
     if (!claims.length) return { results: [], searched: false };
-    const eng = b.engine === 'deep' ? 'deep' : FC.engine();
+    const t0 = Date.now();
+    let eng = b.engine === 'deep' ? 'deep' : FC.engine();
+    // The monthly AI budget (lib/budget.js): once it is used up, no paid OpenAI web search. The free engine is used
+    // instead when it can be; the "Deep check" button says why it cannot run.
+    if (eng !== 'lite') {
+      const gate = await BUDGET.webSearchAllowed();
+      if (!gate.allowed) {
+        if (b.engine === 'deep' || !jev.configured()) throw new HttpError(402, gate.note);
+        eng = 'lite';
+      }
+    }
     const results = await Promise.all(claims.map((c) => FC.verifyClaim(c, eng).catch((e) => ({
       id: c.id, engine: eng === 'lite' ? 'lite' : 'deep', verdict: 'Error', correction: '', sourceUrl: '', sourceTitle: '', note: e.message,
       confidence: null, cited: false, searched: false, searchError: e.message
@@ -197,6 +211,18 @@ module.exports = handler({
       r.reachable = s ? (s.ok ? true : ([401, 403, 405, 429, 999].indexOf(s.status) >= 0 ? null : false)) : null;
       r.httpStatus = s ? s.status : 0;
     });
+    // External link suggestions must be official sources whose page states the sentence's own names, numbers and
+    // dates (lib/sources.js; the page is opened, no AI). Skipped when time is short (60 s limit).
+    const claimOf = (r) => claims.find((x) => String(x.id) === String(r.id));
+    results.forEach((r) => { const c = claimOf(r); if (c && r.sourceUrl) r.official = SRC.officialFor(c.anchor, c.sentence, r.sourceUrl); });
+    if (Date.now() - t0 < 40000) {
+      await Promise.all(results.map(async (r) => {
+        const c = claimOf(r);
+        if (!c || !r.sourceUrl || !r.official || r.reachable === false || ['Supported', 'Partially supported'].indexOf(r.verdict) < 0) return;
+        r.proof = await SRC.pageProof(r.sourceUrl, c);
+        r.proofNote = SRC.proofNote(r.proof);
+      }));
+    }
     // Remember the verdicts so the same sentence is not checked again (best effort: a sheet error must not fail the check).
     try { await FC.saveCache(claims, results, String(b.reportName || '')); } catch (e) { /* ignore */ }
     const searched = results.some((r) => r.searched);

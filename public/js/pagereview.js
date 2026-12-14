@@ -17,11 +17,13 @@
 
   const KINDS = [
     ['data', 'Data consistency and contradictions'], ['facts', 'Facts (official sources only)'], ['faq', 'FAQs'], ['image', 'Image and the text in the image'],
-    ['language', 'Spelling, grammar (US English) and repeated sentences'], ['meta', 'Meta, SEO and keywords'], ['links', 'Links (internal and external)'],
+    ['language', 'Spelling, grammar (US English) and repeated sentences'], ['meta', 'Meta, SEO, keywords and page structure'], ['links', 'Links (internal and external)'],
     ['snapshot', 'Report Snapshot'], ['toc', 'Table of Contents']
   ];
   const RUN = ['data', 'faq', 'image', 'language', 'repeat', 'meta', 'links', 'snapshot', 'toc'];
-  const LIVE_ONLY = ['snapshot', 'toc'];
+  // The Report Snapshot and Table of Contents are read from the website's data service (lib/page.js), which has
+  // them for preview pages too, so both are checked in the Publish Check as well (no tab is live-only now).
+  const LIVE_ONLY = [];
   const IN_TEXT = ['data', 'facts', 'faq', 'language'];
   const SEV = { error: 0, warning: 1, check: 2 };
   const LABEL_RE = /^\[(Verified|Likely accurate|Needs verification|Incorrect|Outdated)\]\s*/;
@@ -235,7 +237,6 @@
         (kind === 'image' && st.images.length ? st.images.map((im) => '<h3>Text read from the image</h3><div class="quote">' + esc(im.text) + '</div>').join('') : '') +
         '</div></details>';
     });
-    if (!live) html += '<p class="hint">The Report Snapshot and Table of Contents are checked in Live Tracker once the report is live.</p>';
     html += '</div>';
     box.innerHTML = html;
     const now = document.getElementById(st.id + 'Text');
@@ -243,7 +244,9 @@
   }
 
   // ---------- facts against official sources ----------
-  function slim(c) { return { id: c.id, key: c.key, sentence: c.sentence, claim: c.claim, anchor: c.anchor, date: c.date }; }
+  // linkUrl = the outside link in the sentence: the server reads it first when it is an official source, which is
+  // far cheaper than an OpenAI web search.
+  function slim(c) { return { id: c.id, key: c.key, sentence: c.sentence, claim: c.claim, anchor: c.anchor, date: c.date, linkUrl: c.linkUrl || '' }; }
 
   function labelOf(r) {
     if (r.label) return r.label;
@@ -257,8 +260,13 @@
     const c = await KR.api('rd', 'claims', { content: page.descriptionText, links: hrefs, max: 12 });
     const claims = c.claims || [];
     const got = {};
-    // Only verdicts that were made against official sources are reused.
-    claims.forEach((cl) => { if (cl.cached && cl.cached.engine === 'official') got[cl.id] = Object.assign({ fromCache: true }, cl.cached); });
+    // Only verdicts that were made against official sources are reused. A "Needs verification" is checked again
+    // when the sentence now carries a link (the writer may have added the official source).
+    claims.forEach((cl) => {
+      if (!cl.cached || cl.cached.engine !== 'official') return;
+      if (cl.linkUrl && labelOf(cl.cached) === 'Needs verification') return;
+      got[cl.id] = Object.assign({ fromCache: true }, cl.cached);
+    });
     const todo = claims.filter((cl) => !got[cl.id]);
     const reused = claims.length - todo.length;
     if (web && todo.length) {
@@ -290,10 +298,36 @@
         issues.push({ severity: 'check', section: 'Fact: needs verification', quote: cl.sentence, problem: 'No official source confirms: ' + cl.claim + (note ? ' (' + note + ')' : ''), fix: 'Confirm it on the organization\'s own website and link that page, or remove the claim.' });
       } else {
         if (r.sourceUrl) verified.push({ claim: cl.claim, url: r.sourceUrl, title: r.sourceTitle || '', label });
-        if (!cl.hasLink && r.sourceUrl) issues.push({ severity: 'check', section: 'Source link', quote: cl.sentence, problem: 'This fact is confirmed by an official source, but the sentence has no source link.', fix: 'Link "' + (cl.anchor || 'the organization name') + '" to ' + r.sourceUrl });
+        // The suggested link is the official page found. The server opened it (no AI): a page that does not state
+        // the sentence's names, numbers or dates is not suggested, because it would not support the sentence.
+        const proof = r.proof ? r.proof.status : (/does not mention/.test(note) ? 'missing' : /states/.test(note) ? 'states' : '');
+        if (!cl.hasLink && r.sourceUrl && proof === 'missing') {
+          issues.push({ severity: 'check', section: 'Source link', quote: cl.sentence, problem: 'This fact has no source link. An official source confirms it, but the page found (' + r.sourceUrl + ') does not state it: ' + note, fix: 'Find the official page that states this fact (press release, report or regulation) and link "' + (cl.anchor || 'the organization name') + '" to it.' });
+        } else if (!cl.hasLink && r.sourceUrl) {
+          issues.push({ severity: 'check', section: 'Source link', quote: cl.sentence, problem: 'This fact is confirmed by an official source, but the sentence has no source link.' + (proof === 'states' ? ' The page was opened and states this fact.' : proof === 'unread' || /could not be opened/.test(note) ? ' The page could not be opened automatically, so open it to confirm before linking.' : ''), fix: 'Link "' + (cl.anchor || 'the organization name') + '" to ' + r.sourceUrl });
+        }
       }
     });
     return { status: issues.length ? 'Issues' : 'OK', issues, verified, reused, claims: claims.length };
+  }
+
+  // ---------- US English dictionary and company names (no AI) ----------
+  // The Content tab's check (js/content.js: the en_US dictionary, British spellings, Wiktionary and Wikipedia for
+  // unknown words, and Wikipedia, Wikidata, the GLEIF register and company websites for company names) on the page's
+  // description and FAQs. It runs in the browser and is free. Only spelling and company-name findings are taken:
+  // repeated sentences and spacing are already checked on the server.
+  async function dictionaryRun(page) {
+    if (!KR.contentCheck || typeof KR.contentCheck.check !== 'function') return { status: 'OK', issues: [] };
+    const desc = String(page.descriptionText || '').split('\n').filter((l) => l.trim().indexOf('[IMAGE') !== 0)
+      .map((l) => l.replace(/^#{1,6} /, '').replace(/^- /, '')).join('\n');
+    const text = [desc].concat((page.faqs || []).map((f) => f.q + '\n' + f.a)).join('\n');
+    const res = await KR.contentCheck.check(text, { keywords: null });
+    const issues = [];
+    (res.issues || []).forEach((it) => {
+      if (it.type === 'spelling') issues.push({ severity: it.severity, section: it.us ? 'Spelling (US English)' : 'Spelling', quote: it.word, problem: it.problem, fix: it.fix || '' });
+      else if (it.type === 'name') issues.push({ severity: it.severity, section: 'Company name', quote: it.quote, problem: it.problem, fix: it.fix || '' });
+    });
+    return { status: issues.length ? 'Issues' : 'OK', issues };
   }
 
   // ---------- the report's keywords on the page ----------
@@ -398,12 +432,13 @@
     }
 
     const results = {};
-    const kinds = RUN.filter((k) => live || LIVE_ONLY.indexOf(k) < 0).concat(['facts']);
-    const labelOfKind = (k) => (k === 'repeat' ? 'Repeated sentences' : (KINDS.find((p) => p[0] === k) || [k, k])[1]);
+    const kinds = RUN.filter((k) => live || LIVE_ONLY.indexOf(k) < 0).concat(['facts', 'dictionary']);
+    const labelOfKind = (k) => (k === 'repeat' ? 'Repeated sentences' : k === 'dictionary' ? 'US English dictionary and company names (no AI)' : (KINDS.find((p) => p[0] === k) || [k, k])[1]);
     await KR.runLimited(kinds.map((kind) => async () => {
       const stp = prog.step('Checking ' + labelOfKind(kind) + '...');
       try {
         if (kind === 'facts') results.facts = await factRun(page, opts.web !== false, stp);
+        else if (kind === 'dictionary') results.dictionary = await dictionaryRun(page);
         else results[kind] = await KR.api('pagecheck', 'check', { kind, page });
         stp.done(labelOfKind(kind) + ': ' + (results[kind].issues || []).length + ' to change' + (kind === 'facts' && results.facts.reused ? ' · ' + results.facts.reused + ' fact(s) reused' : ''));
       } catch (e) {
@@ -412,6 +447,13 @@
       }
     }), 4);
 
+    // The dictionary check is saved and shown with spelling and grammar. A word the server's rules already
+    // flagged (a British spelling) is listed once.
+    const dict = results.dictionary || { issues: [] };
+    delete results.dictionary;
+    if (!results.language) results.language = { status: 'OK', issues: [] };
+    const quoted = new Set((results.language.issues || []).map((x) => String(x.quote || '').toLowerCase()));
+    results.language.issues = (results.language.issues || []).concat((dict.issues || []).filter((x) => !quoted.has(String(x.quote || '').toLowerCase())));
     // Repeated sentences are saved and shown with spelling and grammar.
     const rep = results.repeat || { issues: [] };
     if (!results.language) results.language = { status: 'OK', issues: [] };

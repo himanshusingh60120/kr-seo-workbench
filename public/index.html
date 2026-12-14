@@ -247,7 +247,7 @@
 <section id="tab-publish" class="tab">
   <div class="card">
     <h2>Publish check</h2>
-    <p class="lead">Checks the preview page before it goes live: data consistency, facts, FAQs, infographic numbers against the content, spelling and grammar, meta, the report's primary and must-use keywords, and links. The Report Snapshot and Table of Contents are checked in Live Tracker once the report is live.</p>
+    <p class="lead">Checks the preview page before it goes live: data consistency, facts, FAQs, infographic numbers against the content, US English spelling and grammar, meta, page structure, the report's primary and must-use keywords, links, and the Report Snapshot and Table of Contents against the description.</p>
     <label>Preview URL<input id="pcUrl" type="url" placeholder="https://www.kingsresearch.com/preview/report/digital-provenance-market-3188"></label>
     <div class="row">
       <button id="pcRun" class="btn primary" type="button">Run publish check</button>
@@ -270,6 +270,19 @@
     </div>
     <div id="lvSyncResult" class="note hidden"></div>
     <div id="lvTable"></div>
+  </div>
+  <div class="card">
+    <h2>Free page audit (no AI)</h2>
+    <p class="lead">Checks report pages with the exact rules only: Report Snapshot and Table of Contents against the description, page structure, CAGR and share maths, US English and house style, FAQ key players, and links (broken, not official, home page, page that does not state the fact). It uses no AI and costs nothing. Pages with the lowest score come first: run the full live check (with AI) on those.</p>
+    <div class="row">
+      <label>Pages <select id="auScope"><option value="research">Live reports in the Research List</option><option value="sitemap">Every report in the sitemap (sync it first)</option></select></label>
+      <label>How many <select id="auCount"><option>10</option><option selected>25</option><option>50</option><option>100</option></select></label>
+      <button id="auRun" class="btn primary" type="button">Run free audit</button>
+      <button id="auStop" class="btn hidden" type="button">Stop</button>
+      <button id="auLoad" class="btn" type="button">Show saved audits</button>
+    </div>
+    <div id="auProgress" class="progress"></div>
+    <div id="auTable"></div>
   </div>
   <div class="card">
     <h2>Check any live URL</h2>

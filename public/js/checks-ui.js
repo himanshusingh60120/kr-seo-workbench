@@ -49,8 +49,19 @@
       } else if (c.verdict === 'Check manually') {
         issues.push({ severity: 'check', section: 'Fact', quote: c.sentence, problem: 'Could not be confirmed automatically: ' + c.claim + (c.note ? ' (' + c.note + ')' : ''), fix: (c.sourceUrl ? 'Open the source shown in the claims table and confirm it' : 'Find a source and confirm it') + ', or click "Deep check".' });
       }
+      // A link is suggested only when it is an official source (the organization's own website, or a government,
+      // regulator or institution website) and its page, opened by the server, does not lack the sentence's facts.
+      // A third-party page (news, blog, social media) is given as a lead to the official page, never as the link.
       if (!c.hasLink && c.sourceUrl && (c.verdict === 'Supported' || c.verdict === 'Partially supported')) {
-        suggestions.push({ anchor: c.anchor || '', url: c.sourceUrl, title: c.sourceTitle || '', claim: c.claim, reachable: c.reachable, verdict: c.verdict });
+        let host = '';
+        try { host = new URL(c.sourceUrl).hostname.replace(/^www\./, ''); } catch (e) { host = c.sourceUrl; }
+        if (c.official === false) {
+          issues.push({ severity: 'check', section: 'Source link', quote: c.sentence, problem: 'This fact has no source link. The only source found is ' + host + ', which is not the organization\'s own website or a government or regulator website.', fix: 'Link "' + (c.anchor || 'the organization name') + '" to the official page (press release, newsroom, or the regulator\'s page). Lead: ' + c.sourceUrl });
+        } else if (c.proof && c.proof.status === 'missing') {
+          issues.push({ severity: 'check', section: 'Source link', quote: c.sentence, problem: 'This fact has no source link. The official page found (' + c.sourceUrl + ') does not state it: ' + (c.proofNote || ''), fix: 'Find the official page that states this fact and link "' + (c.anchor || 'the organization name') + '" to it.' });
+        } else {
+          suggestions.push({ anchor: c.anchor || '', url: c.sourceUrl, title: c.sourceTitle || '', claim: c.claim, reachable: c.reachable, verdict: c.verdict, proofNote: c.proofNote || '' });
+        }
       } else if (!c.hasLink && c.verdict === 'Supported') {
         issues.push({ severity: 'check', section: 'Source link', quote: c.sentence, problem: 'Claim has no source link.', fix: 'Link the organization name to its press release or official page.' });
       }
@@ -153,11 +164,11 @@
   };
 
   KR.suggestionsHtml = (sugs) => {
-    if (!sugs || !sugs.length) return '<p class="hint">No external link suggestions (claims are already linked, or no matching reliable source was found).</p>';
+    if (!sugs || !sugs.length) return '<p class="hint">No external link suggestions (claims are already linked, or no official page that states the claim was found).</p>';
     return '<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Anchor text</th><th>Link to</th><th>Supports the claim</th><th></th></tr></thead><tbody>' +
       sugs.map((s) => '<tr><td><b>' + esc(s.anchor || '(choose the organization name)') + '</b></td>' +
         '<td class="small"><a href="' + esc(s.url) + '" target="_blank" rel="noopener">' + esc(s.title || s.url) + '</a><div class="muted">' + esc(s.url) + '</div>' + (s.reachable === false ? '<span class="tag bad">not reachable, find another source</span>' : '') + '</td>' +
-        '<td class="small">' + esc(s.claim) + '</td>' +
+        '<td class="small">' + esc(s.claim) + (s.proofNote ? '<div class="muted">' + esc(s.proofNote) + '</div>' : '') + '</td>' +
         '<td><button class="btn tiny" type="button" data-copy="' + esc('<a href="' + s.url + '" target="_blank" rel="noopener noreferrer">' + (s.anchor || '') + '</a>') + '">Copy HTML</button></td></tr>').join('') +
       '</tbody></table></div>';
   };

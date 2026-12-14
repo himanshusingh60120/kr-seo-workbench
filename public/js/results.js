@@ -23,7 +23,7 @@
     document.body.classList.add('kr-viewer');
     const style = document.createElement('style');
     style.textContent = '.kr-viewer #rdRun,.kr-viewer #rdSave,.kr-viewer #pcRun,.kr-viewer #lvRun,.kr-viewer #lvCheckAll,' +
-      '.kr-viewer [data-lvcheck],.kr-viewer .kr-dec{display:none !important}';
+      '.kr-viewer [data-lvcheck],.kr-viewer .kr-dec,.kr-viewer #auRun,.kr-viewer [data-aufull]{display:none !important}';
     document.head.appendChild(style);
     const msg = 'You can read check results, but checks are run only by the check team' + (team ? ' (' + team + ')' : '') + '. Open "Check results" to see their findings.';
     ['#rdProgress', '#pcProgress', '#lvProgress'].forEach((sel) => {

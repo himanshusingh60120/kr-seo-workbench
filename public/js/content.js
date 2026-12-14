@@ -418,8 +418,17 @@
       if (list && !c.list) { c.list = true; c.name = name; }
       c.occ.push({ line: li, s, e });
     };
+    // The "key players" line that is followed by a list. (A later FAQ question such as "Who are the key players in
+    // the ... market?" is followed by a sentence, not a list, so it is not taken for the list's heading.)
     let head = -1;
-    lines.forEach((l, i) => { if (/key (players|companies)/i.test(l) && l.trim().length <= 160) head = i; });
+    const listy = (s) => { const n = String(s || '').replace(/^[\s\-•·*]+/, '').trim(); return !!n && n.length <= 100 && !/\?$/.test(n) && /^[A-Z0-9]/.test(n); };
+    lines.forEach((l, i) => {
+      if (head >= 0 || !/key (players|companies)/i.test(l) || l.trim().length > 160) return;
+      let k = i + 1;
+      while (k < lines.length && !lines[k].trim()) k++;
+      if (listy(lines[k]) && listy(lines[k + 1])) head = i;
+    });
+    if (head < 0) lines.forEach((l, i) => { if (/key (players|companies)/i.test(l) && l.trim().length <= 160) head = i; });
     const listLines = new Set();
     if (head >= 0) {
       for (let li = head + 1; li < lines.length; li++) {
